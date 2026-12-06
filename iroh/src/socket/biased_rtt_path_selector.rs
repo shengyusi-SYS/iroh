@@ -90,6 +90,7 @@ impl TransportBias {
 #[cfg_attr(not(feature = "unstable-custom-transports"), allow(unreachable_pub))]
 pub struct BiasedRttPathSelector {
     biases: Arc<FxHashMap<AddrKind, TransportBias>>,
+    native_only: bool,
 }
 
 impl Default for BiasedRttPathSelector {
@@ -103,11 +104,22 @@ impl Default for BiasedRttPathSelector {
         map.insert(AddrKind::Relay, TransportBias::backup());
         Self {
             biases: Arc::new(map),
+            native_only: false,
         }
     }
 }
 
 impl BiasedRttPathSelector {
+    /// Use the default ordering for IP and relay paths, leaving custom paths
+    /// available for explicit stream affinity without promoting them for the peer.
+    #[cfg(feature = "unstable-custom-transports")]
+    pub fn native_only() -> Self {
+        Self {
+            native_only: true,
+            ..Self::default()
+        }
+    }
+
     /// Returns a new selector with the given bias added or updated for `kind`.
     #[cfg(all(test, feature = "unstable-custom-transports"))]
     pub(crate) fn with_bias(self, kind: AddrKind, bias: TransportBias) -> Self {
@@ -115,6 +127,7 @@ impl BiasedRttPathSelector {
         map.insert(kind, bias);
         Self {
             biases: Arc::new(map),
+            ..self
         }
     }
 
@@ -147,6 +160,9 @@ impl PathSelector for BiasedRttPathSelector {
         trace!("dumping path RTTs");
         for psd in ctx.paths() {
             let network_path = psd.network_path();
+            if self.native_only && matches!(network_path.addr_kind(), AddrKind::Custom(_)) {
+                continue;
+            }
             // Skip paths whose stats can't be read (e.g. closed concurrently with select).
             let Some(stats) = psd.stats() else {
                 continue;
