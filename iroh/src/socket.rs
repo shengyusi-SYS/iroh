@@ -356,8 +356,8 @@ pub(crate) struct Socket {
     net_report: Watchable<(Option<Report>, UpdateReason)>,
     /// If the last net_report report, reports IPv6 to be available.
     ipv6_reported: Arc<AtomicBool>,
-    /// Maps for resolving mapped addrs to/from IP and relay addresses.
-    mapped_addrs: MappedAddrs,
+    /// Maps between transport addresses and the addresses used by Noq.
+    pub(crate) mapped_addrs: MappedAddrs,
 
     /// Local addresses
     local_addrs_watch: LocalAddrsWatch,
@@ -983,6 +983,7 @@ impl EndpointInner {
                 address_lookup.clone(),
                 shutdown_token.child_token(),
                 path_selector,
+                transports.create_custom_senders().collect(),
                 span.clone(),
             )
         };
@@ -1350,6 +1351,25 @@ impl EndpointInner {
             .await
             .ok()?;
         rx.await.ok()
+    }
+
+    #[cfg(feature = "unstable-custom-transports")]
+    pub(crate) async fn retire_custom_path(
+        &self,
+        peer_id: EndpointId,
+        remote: iroh_base::CustomAddr,
+    ) {
+        let Some(sender) = self.remote_actors.get(&peer_id) else {
+            return;
+        };
+        let (tx, rx) = oneshot::channel();
+        if sender
+            .send(RemoteStateMessage::RetireCustomPath(remote, tx))
+            .await
+            .is_ok()
+        {
+            rx.await.ok();
+        }
     }
 
     /// Registers the connection in the `RemoteStateActor`.

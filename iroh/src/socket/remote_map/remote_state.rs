@@ -6,7 +6,7 @@ use std::{
     task::Poll,
 };
 
-use iroh_base::{EndpointId, TransportAddr};
+use iroh_base::{CustomAddr, EndpointId, TransportAddr};
 use n0_error::StackResultExt;
 use n0_future::{
     FuturesUnordered, FuturesUnorderedBounded, MaybeFuture, MergeUnbounded, Stream, StreamExt,
@@ -17,7 +17,7 @@ use n0_future::{
 };
 use n0_watcher::Watcher;
 use noq::{Closed, PathStats, PathStatus, WeakConnectionHandle};
-use noq_proto::{PathError, PathEvent as NoqPathEvent, PathId, n0_nat_traversal};
+use noq_proto::{ClosePathError, PathError, PathEvent as NoqPathEvent, PathId, n0_nat_traversal};
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 use tokio::sync::{mpsc, oneshot};
@@ -37,7 +37,7 @@ use crate::{
     socket::{
         Metrics as SocketMetrics, RELAY_PATH_MAX_IDLE_TIMEOUT,
         remote_map::remote_state::path_watcher::PathStateSender,
-        transports::{self, OwnedTransmit, TransportsSender},
+        transports::{self, OwnedTransmit, TransportsSender, custom::CustomSender},
     },
 };
 
@@ -172,6 +172,7 @@ struct State {
 
     /// The path selector used to pick the preferred path among the candidates.
     path_selector: Arc<dyn PathSelector>,
+    custom_senders: Arc<[Arc<dyn CustomSender>]>,
 }
 
 impl RemoteStateActor {
@@ -183,6 +184,7 @@ impl RemoteStateActor {
         metrics: Arc<SocketMetrics>,
         address_lookup: AddressLookupServices,
         path_selector: Arc<dyn PathSelector>,
+        custom_senders: Arc<[Arc<dyn CustomSender>]>,
     ) -> Self {
         Self {
             connections: FxHashMap::default(),
@@ -203,6 +205,7 @@ impl RemoteStateActor {
                 pending_open_paths: VecDeque::new(),
                 address_lookup_stream: None,
                 path_selector,
+                custom_senders,
             },
         }
     }
@@ -375,6 +378,11 @@ impl RemoteStateActor {
                 };
                 tx.send(info).ok();
             }
+            #[cfg(feature = "unstable-custom-transports")]
+            RemoteStateMessage::RetireCustomPath(remote, tx) => {
+                self.handle_msg_retire_custom_path(remote);
+                tx.send(()).ok();
+            }
             RemoteStateMessage::NetworkChange { is_major } => {
                 self.handle_msg_network_change(is_major);
             }
@@ -449,6 +457,44 @@ impl RemoteStateActor {
         self.trigger_holepunching();
         self.select_path();
         tx.send(path_state_receiver).ok();
+    }
+
+    #[cfg(feature = "unstable-custom-transports")]
+    fn handle_msg_retire_custom_path(&mut self, remote: CustomAddr) {
+        let addr = transports::Addr::Custom(remote);
+        self.state.paths.remove(&addr);
+        self.state
+            .pending_open_paths
+            .retain(|path| path.remote() != addr);
+        if self.state.pending_open_paths.is_empty() {
+            self.state.scheduled_open_path = None;
+        }
+        if self
+            .state
+            .selected_path
+            .as_ref()
+            .is_some_and(|path| path.remote() == addr)
+        {
+            self.state.selected_path = None;
+        }
+
+        for conn_state in self.connections.values_mut() {
+            let Some(conn) = conn_state.handle.upgrade() else {
+                continue;
+            };
+            let paths: SmallVec<[PathId; 1]> = conn_state
+                .paths
+                .iter()
+                .filter_map(|(id, path)| (path.remote() == addr).then_some(*id))
+                .collect();
+            for id in paths {
+                if let Some(path) = conn.path(id) {
+                    close_unavailable_custom_path(&conn, &path);
+                }
+                conn_state.remove_path(&id, &conn);
+            }
+        }
+        self.select_path();
     }
 
     /// Handles [`RemoteStateMessage::NetworkChange`].
@@ -1002,6 +1048,12 @@ impl State {
         let network_path = self
             .mapped_addrs
             .to_transport_tuple(&path.network_path().ok()?)?;
+        if let transports::FourTuple::Custom { remote, .. } = &network_path
+            && !self.can_send_custom(remote)
+        {
+            close_unavailable_custom_path(&conn_state.handle.upgrade()?, path);
+            return None;
+        }
         event!(
             target: "iroh::_events::path::open",
             Level::DEBUG,
@@ -1060,6 +1112,11 @@ impl State {
         if conn.side().is_server() {
             return;
         }
+        if let transports::FourTuple::Custom { remote, .. } = open_4tuple
+            && !self.can_send_custom(remote)
+        {
+            return;
+        }
         // Already open on this connection; nothing to do.
         if conn_state.paths.values().any(|a| a == open_4tuple) {
             return;
@@ -1094,6 +1151,12 @@ impl State {
         }
     }
 
+    fn can_send_custom(&self, addr: &CustomAddr) -> bool {
+        self.custom_senders
+            .iter()
+            .any(|sender| sender.is_valid_send_addr(addr))
+    }
+
     /// Returns the [`PathStatus`] for `addr`.
     ///
     /// Returns [`PathStatus::Available`] if `addr` is the currently-selected path,
@@ -1113,6 +1176,13 @@ impl State {
             .iter()
             .map(|d| d.addr)
             .collect()
+    }
+}
+
+fn close_unavailable_custom_path(conn: &noq::Connection, path: &noq::Path) {
+    if let Err(ClosePathError::LastOpenPath | ClosePathError::MultipathNotNegotiated) = path.close()
+    {
+        conn.close(0u32.into(), b"custom transport unavailable");
     }
 }
 
@@ -1218,6 +1288,9 @@ pub(crate) enum RemoteStateMessage {
     ///
     /// This currently only includes a list of all known transport addresses for the remote.
     RemoteInfo(oneshot::Sender<RemoteInfo>),
+    /// Retires a custom transport address from every connection to this peer.
+    #[cfg(feature = "unstable-custom-transports")]
+    RetireCustomPath(CustomAddr, oneshot::Sender<()>),
     /// The network status has changed in some way
     NetworkChange { is_major: bool },
 }

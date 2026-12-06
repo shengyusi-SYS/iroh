@@ -52,6 +52,11 @@ use crate::{
         transports::{self, LocalTransportAddr},
     },
 };
+#[cfg(feature = "unstable-custom-transports")]
+use crate::{
+    endpoint::transports::{CustomAddr, PathError},
+    socket::remote_map::MappedAddrs,
+};
 
 /// The remote address for an incoming connection.
 ///
@@ -351,7 +356,12 @@ fn conn_from_noq_conn(
     Ok(async move {
         let paths = fut.await?;
         let conn = Connection {
-            data: HandshakeCompletedData { info, paths },
+            data: HandshakeCompletedData {
+                info,
+                paths,
+                #[cfg(feature = "unstable-custom-transports")]
+                mapped_addrs: inner.mapped_addrs.clone(),
+            },
             inner: conn,
         };
 
@@ -756,6 +766,8 @@ pub struct Connection<State: ConnectionState = HandshakeCompleted> {
 pub struct HandshakeCompletedData {
     info: StaticInfo,
     paths: PathStateReceiver,
+    #[cfg(feature = "unstable-custom-transports")]
+    mapped_addrs: MappedAddrs,
 }
 
 /// Static info from a completed TLS handshake.
@@ -1151,6 +1163,32 @@ impl<T: ConnectionState> Connection<T> {
 }
 
 impl Connection<HandshakeCompleted> {
+    /// Opens or reuses a custom transport path on this connection.
+    ///
+    /// The application must set up the custom transport on both endpoints first.
+    /// The QUIC client calls this method and waits for path validation. Once the
+    /// path is established, iroh's path selector can choose it for application
+    /// traffic. A newly opened path starts as a backup.
+    ///
+    /// Dropping the future after it starts does not cancel path validation.
+    #[cfg(feature = "unstable-custom-transports")]
+    pub async fn open_custom_path(
+        &self,
+        local: CustomAddr,
+        remote: CustomAddr,
+    ) -> Result<PathId, PathError> {
+        let path = transports::FourTuple::Custom {
+            local: Some(local),
+            remote,
+        };
+        let mapped = self.data.mapped_addrs.to_mapped_tuple(&path);
+        let path = self
+            .inner
+            .open_path_ensure(mapped, noq::PathStatus::Backup)
+            .await?;
+        Ok(path.id())
+    }
+
     /// Extracts the ALPN protocol from the peer's handshake data.
     pub fn alpn(&self) -> &[u8] {
         &self.data.info.alpn

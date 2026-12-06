@@ -124,6 +124,13 @@ impl RemotePathState {
         }
     }
 
+    /// Forgets a transport address, accounting for any active path.
+    #[cfg(feature = "unstable-custom-transports")]
+    pub(super) fn remove(&mut self, addr: &transports::Addr) {
+        self.abandoned_path(addr);
+        self.paths.remove(addr);
+    }
+
     /// Inserts multiple addresses of unknown status into our list of potential paths.
     ///
     /// If this caused the path set to transition from empty to non-empty, any

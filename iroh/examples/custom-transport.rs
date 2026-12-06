@@ -5,7 +5,9 @@ use iroh::{
     Endpoint, SecretKey, TransportAddr,
     endpoint::{
         Builder, Connection, presets,
-        transports::{Addr, PathSelection, PathSelectionContext, PathSelector},
+        transports::{
+            Addr, DefaultPathSelector, PathSelection, PathSelectionContext, PathSelector,
+        },
     },
     protocol::{AcceptError, ProtocolHandler, Router},
     test_utils::test_transport::{TEST_TRANSPORT_ID, TestNetwork, TestTransport},
@@ -34,10 +36,9 @@ struct Args {
     delay: u64,
 }
 
-/// A [`PathSelector`] that prefers the test custom transport whenever a candidate path on
-/// it exists, falling back to the lowest-RTT candidate otherwise.
-#[derive(Debug)]
-struct PreferTestTransport;
+/// A [`PathSelector`] that prefers the test transport and otherwise uses iroh's default policy.
+#[derive(Debug, Default)]
+struct PreferTestTransport(DefaultPathSelector);
 
 impl PathSelector for PreferTestTransport {
     fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
@@ -47,25 +48,15 @@ impl PathSelector for PreferTestTransport {
             let rtt = p.stats().map(|s| s.rtt);
             tracing::debug!(%network_path, ?rtt);
         }
-        let mut selection = PathSelection::none();
         // First preference: any path on our test custom transport.
         if let Some(p) = ctx.paths().find(
             |p| matches!(p.network_path().remote(), Addr::Custom(c) if c.id() == TEST_TRANSPORT_ID),
         ) {
+            let mut selection = PathSelection::none();
             selection.set(&p);
             return selection;
         }
-        // Otherwise: lowest RTT wins.  Paths whose stats can't be read (closed
-        // concurrently with selection) are skipped entirely.
-        if let Some(p) = ctx
-            .paths()
-            .filter_map(|p| p.stats().map(|s| (p, s.rtt)))
-            .min_by_key(|(_, rtt)| *rtt)
-            .map(|(p, _)| p)
-        {
-            selection.set(&p);
-        }
-        selection
+        self.0.select(ctx)
     }
 }
 
@@ -76,7 +67,7 @@ impl Args {
             .secret_key(secret_key)
             .preset(transport)
             // Always prefer the custom transport when it has a working path.
-            .path_selector(Arc::new(PreferTestTransport));
+            .path_selector(Arc::new(PreferTestTransport::default()));
         if !self.keep_ip {
             builder = builder.clear_ip_transports();
         }

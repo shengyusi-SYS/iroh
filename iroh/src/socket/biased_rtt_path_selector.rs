@@ -87,7 +87,8 @@ impl TransportBias {
 /// (IPv6 has a 3ms RTT advantage), Relay is backup, custom transports are primary with
 /// no advantage.
 #[derive(Debug, Clone)]
-pub(crate) struct BiasedRttPathSelector {
+#[cfg_attr(not(feature = "unstable-custom-transports"), allow(unreachable_pub))]
+pub struct BiasedRttPathSelector {
     biases: Arc<FxHashMap<AddrKind, TransportBias>>,
 }
 

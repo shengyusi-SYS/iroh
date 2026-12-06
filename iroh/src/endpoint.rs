@@ -38,7 +38,11 @@ pub mod transports {
     //!
     //! </div>
 
+    pub use iroh_base::CustomAddr;
+    pub use noq_proto::PathError;
+
     pub use super::socket::{
+        biased_rtt_path_selector::BiasedRttPathSelector as DefaultPathSelector,
         remote_map::{PathSelection, PathSelectionContext, PathSelectionData, PathSelector},
         transports::{
             Addr, AddrKind, FourTuple, RecvInfo, Transmit,
@@ -61,7 +65,7 @@ use crate::address_lookup::PkarrResolver;
 #[cfg(not(wasm_browser))]
 use crate::dns::DnsResolver;
 #[cfg(feature = "unstable-custom-transports")]
-use crate::endpoint::transports::CustomTransport;
+use crate::endpoint::transports::{CustomAddr, CustomTransport};
 #[cfg(feature = "unstable-net-report")]
 use crate::net_report::Report as NetReport;
 pub use crate::tls::TlsConfigError;
@@ -1687,6 +1691,17 @@ impl Endpoint {
     }
 
     // # Methods for less common state updates.
+
+    /// Retires a custom transport address on every connection to the peer.
+    ///
+    /// Unregister the carrier from the custom transport before calling this method.
+    /// The endpoint selects another path on active connections when possible. A
+    /// connection with no remaining path is closed. If the peer has no active
+    /// state, this method has no effect.
+    #[cfg(feature = "unstable-custom-transports")]
+    pub async fn retire_custom_path(&self, peer_id: EndpointId, remote: CustomAddr) {
+        self.inner.retire_custom_path(peer_id, remote).await;
+    }
 
     /// Notifies the system of potential network changes.
     ///

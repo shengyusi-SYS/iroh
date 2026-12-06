@@ -503,6 +503,100 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    #[traced_test]
+    async fn custom_path_on_established_connection() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let network = TestNetwork::new();
+            let bind = |secret: SecretKey| {
+                let transport = network.create_transport(secret.public())?;
+                Ok::<_, n0_error::AnyError>(
+                    Endpoint::builder(presets::Minimal)
+                        .secret_key(secret)
+                        .add_custom_transport(transport)
+                        .path_selector(Arc::new(BiasedRttPathSelector::default().with_bias(
+                            AddrKind::Custom(TEST_TRANSPORT_ID),
+                            TransportBias::primary().with_rtt_advantage(Duration::from_secs(10)),
+                        )))
+                        .clear_ip_transports()
+                        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+                        .anyerr()?,
+                )
+            };
+            let client = bind(SecretKey::generate())?.bind().await?;
+            let server = bind(SecretKey::generate())?.bind().await?;
+            let client_router = Router::builder(client).accept(ECHO_ALPN, Echo).spawn();
+            let server_router = Router::builder(server).accept(ECHO_ALPN, Echo).spawn();
+            let client = client_router.endpoint();
+            let server = server_router.endpoint();
+            let direct_addr =
+                |ep: &Endpoint| EndpointAddr::new(ep.id()).with_ip_addr(ep.bound_sockets()[0]);
+            let connections = [
+                client.connect(direct_addr(server), ECHO_ALPN).await?,
+                server.connect(direct_addr(client), ECHO_ALPN).await?,
+            ];
+            let mut streams = Vec::new();
+            for conn in &connections {
+                assert!(
+                    conn.paths_stream()
+                        .wait_any(|path| path.is_selected() && path.is_ip())
+                        .await
+                        .is_some()
+                );
+                let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
+                send.write_all(b"udp").await.anyerr()?;
+                let mut marker = [0; 3];
+                recv.read_exact(&mut marker).await.anyerr()?;
+                assert_eq!(&marker, b"udp");
+                streams.push((send, recv));
+            }
+
+            connections[0]
+                .open_custom_path(to_custom_addr(client.id()), to_custom_addr(server.id()))
+                .await
+                .anyerr()?;
+            let payload = [42; 16 * 1024];
+            let mut received = [0; 16 * 1024];
+            for (conn, (send, recv)) in connections.iter().zip(&mut streams) {
+                let custom_addr = TransportAddr::Custom(to_custom_addr(conn.remote_id()));
+                let path_id = conn
+                    .paths_stream()
+                    .wait_any(|path| path.remote_addr() == &custom_addr && path.is_selected())
+                    .await
+                    .expect("custom path selected on both connections")
+                    .id();
+                let before = conn.paths().get(path_id).unwrap().stats().udp_tx.bytes;
+                send.write_all(&payload).await.anyerr()?;
+                recv.read_exact(&mut received).await.anyerr()?;
+                assert_eq!(received, payload);
+                let after = conn.paths().get(path_id).unwrap().stats().udp_tx.bytes;
+                assert!(after - before >= payload.len() as u64);
+            }
+
+            tokio::join!(
+                client.retire_custom_path(server.id(), to_custom_addr(server.id())),
+                server.retire_custom_path(client.id(), to_custom_addr(client.id())),
+            );
+            for (conn, (send, recv)) in connections.iter().zip(&mut streams) {
+                let paths = conn.paths();
+                assert!(paths.iter().any(|path| path.is_selected() && path.is_ip()));
+                assert!(paths.iter().all(|path| path.is_ip()));
+                drop(paths);
+                send.write_all(b"udp").await.anyerr()?;
+                let mut marker = [0; 3];
+                recv.read_exact(&mut marker).await.anyerr()?;
+                assert_eq!(&marker, b"udp");
+                send.finish().anyerr()?;
+                conn.close(0u32.into(), b"done");
+            }
+            client_router.shutdown().await.anyerr()?;
+            server_router.shutdown().await.anyerr()?;
+            Ok(())
+        })
+        .await
+        .anyerr()?
+    }
+
     /// Test that custom transports can surface a local address per incoming packet.
     #[tokio::test]
     #[traced_test]

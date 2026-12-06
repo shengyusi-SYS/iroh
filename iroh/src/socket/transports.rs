@@ -455,7 +455,7 @@ impl Transports {
         let ip = self.ip.create_sender();
 
         let relay = self.relay.iter().map(|t| t.create_sender()).collect();
-        let custom = self.custom.iter().map(|t| t.create_sender()).collect();
+        let custom = self.create_custom_senders().collect();
         let custom_max_transmit_segments = self.custom_max_transmit_segments();
 
         TransportsSender {
@@ -465,6 +465,12 @@ impl Transports {
             custom,
             custom_max_transmit_segments,
         }
+    }
+
+    pub(super) fn create_custom_senders(&self) -> impl Iterator<Item = Arc<dyn CustomSender>> + '_ {
+        self.custom
+            .iter()
+            .map(|transport| transport.create_sender())
     }
 
     /// Handles potential changes to the underlying network conditions.
