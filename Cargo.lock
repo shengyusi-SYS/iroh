@@ -3128,7 +3128,7 @@ checksum = "38bf9645c8b145698bb0b18a4637dcacbc421ea49bef2317e4fd8065a387cf21"
 [[package]]
 name = "noq"
 version = "1.6.0"
-source = "git+https://github.com/shengyusi-SYS/noq.git?rev=cba6bc8cd62209a221e618646a200e223e18e0ab#cba6bc8cd62209a221e618646a200e223e18e0ab"
+source = "git+https://github.com/shengyusi-SYS/noq.git?rev=c9ce9b27e386a4035e0c0dea76fc8137b45f1d46#c9ce9b27e386a4035e0c0dea76fc8137b45f1d46"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -3149,7 +3149,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.6.0"
-source = "git+https://github.com/shengyusi-SYS/noq.git?rev=cba6bc8cd62209a221e618646a200e223e18e0ab#cba6bc8cd62209a221e618646a200e223e18e0ab"
+source = "git+https://github.com/shengyusi-SYS/noq.git?rev=c9ce9b27e386a4035e0c0dea76fc8137b45f1d46#c9ce9b27e386a4035e0c0dea76fc8137b45f1d46"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -3178,7 +3178,7 @@ dependencies = [
 [[package]]
 name = "noq-udp"
 version = "1.6.0"
-source = "git+https://github.com/shengyusi-SYS/noq.git?rev=cba6bc8cd62209a221e618646a200e223e18e0ab#cba6bc8cd62209a221e618646a200e223e18e0ab"
+source = "git+https://github.com/shengyusi-SYS/noq.git?rev=c9ce9b27e386a4035e0c0dea76fc8137b45f1d46#c9ce9b27e386a4035e0c0dea76fc8137b45f1d46"
 dependencies = [
  "cfg_aliases",
  "libc",

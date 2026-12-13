@@ -10,9 +10,9 @@ members = [
 resolver = "2"
 
 [patch.crates-io]
-noq = { git = "https://github.com/shengyusi-SYS/noq.git", rev = "cba6bc8cd62209a221e618646a200e223e18e0ab" }
-noq-proto = { git = "https://github.com/shengyusi-SYS/noq.git", rev = "cba6bc8cd62209a221e618646a200e223e18e0ab" }
-noq-udp = { git = "https://github.com/shengyusi-SYS/noq.git", rev = "cba6bc8cd62209a221e618646a200e223e18e0ab" }
+noq = { git = "https://github.com/shengyusi-SYS/noq.git", rev = "c9ce9b27e386a4035e0c0dea76fc8137b45f1d46" }
+noq-proto = { git = "https://github.com/shengyusi-SYS/noq.git", rev = "c9ce9b27e386a4035e0c0dea76fc8137b45f1d46" }
+noq-udp = { git = "https://github.com/shengyusi-SYS/noq.git", rev = "c9ce9b27e386a4035e0c0dea76fc8137b45f1d46" }
 
 [profile.release]
 debug = true
