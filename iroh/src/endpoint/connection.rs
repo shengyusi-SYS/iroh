@@ -998,6 +998,13 @@ impl<T: ConnectionState> Connection<T> {
         self.inner.close(error_code, reason)
     }
 
+    /// Restricts outgoing DATAGRAM frames to a path, blocks them, or restores
+    /// normal scheduling. Changes discard queued datagrams and return their count.
+    #[inline]
+    pub fn set_datagram_affinity(&self, affinity: noq::StreamAffinity) -> usize {
+        self.inner.set_datagram_affinity(affinity)
+    }
+
     /// Transmits `data` as an unreliable, unordered application datagram.
     ///
     /// Application datagrams are a low-level primitive. They may be lost or delivered out
