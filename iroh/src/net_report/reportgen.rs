@@ -104,6 +104,7 @@ impl From<netwatch::netmon::State> for IfStateDetails {
 #[cfg(not(wasm_browser))]
 #[derive(Debug, Clone)]
 pub(super) struct SocketState {
+    pub(super) observer: crate::network_observation::Observer,
     /// QUIC client to do QUIC address Discovery
     pub(super) quic_client: Option<QuicClient>,
     /// The DNS resolver to use for probes that need to resolve DNS records.
@@ -388,16 +389,13 @@ impl Actor {
             for (delay, relay) in probe_set.params() {
                 let probe_token = set_token.child_token();
 
-                let fut = probe_token.run_until_cancelled_owned(time::timeout(
-                    PROBES_TIMEOUT,
-                    proto.run(
-                        *delay,
-                        relay.clone(),
-                        #[cfg(not(wasm_browser))]
-                        self.socket_state.clone(),
-                        #[cfg(not(wasm_browser))]
-                        self.tls_config.clone(),
-                    ),
+                let fut = probe_token.run_until_cancelled_owned(proto.run(
+                    *delay,
+                    relay.clone(),
+                    #[cfg(not(wasm_browser))]
+                    self.socket_state.clone(),
+                    #[cfg(not(wasm_browser))]
+                    self.tls_config.clone(),
                 ));
                 probes.spawn(
                     async move {
@@ -512,35 +510,64 @@ impl Probe {
         relay: Arc<RelayConfig>,
         #[cfg(not(wasm_browser))] socket_state: SocketState,
         #[cfg(not(wasm_browser))] tls_config: rustls::ClientConfig,
-    ) -> Result<ProbeReport, ProbeError> {
-        if !delay.is_zero() {
-            trace!("delaying probe");
-            time::sleep(delay).await;
-        }
-        trace!("starting probe");
-
-        let report = match self {
-            Probe::Https => {
-                match run_https_probe(
-                    #[cfg(not(wasm_browser))]
-                    &socket_state.dns_resolver,
-                    relay.url.clone(),
-                    #[cfg(not(wasm_browser))]
-                    tls_config,
-                    #[cfg(not(wasm_browser))]
-                    socket_state.proxy_url.as_ref(),
-                )
-                .await
-                {
-                    Ok(report) => Ok(ProbeReport::Https(report)),
-                    Err(err) => Err(e!(ProbeError::Https, err)),
-                }
+    ) -> Result<Result<ProbeReport, ProbeError>, time::Elapsed> {
+        #[cfg(not(wasm_browser))]
+        use crate::network_observation::{Activity, Attempt, Outcome, Target};
+        #[cfg(not(wasm_browser))]
+        let mut attempt = None;
+        let result = time::timeout(PROBES_TIMEOUT, async {
+            if !delay.is_zero() {
+                trace!("delaying probe");
+                time::sleep(delay).await;
             }
+            trace!("starting probe");
             #[cfg(not(wasm_browser))]
-            Probe::QadIpv4 | Probe::QadIpv6 => unreachable!("must not be used"),
-        };
-        debug!(?report, "probe finished");
-        report
+            {
+                attempt = Some(Attempt::start(Target::url(
+                    &socket_state.observer,
+                    Activity::Https,
+                    &relay.url,
+                    None,
+                )));
+            }
+            let report = match self {
+                Probe::Https => {
+                    match run_https_probe(
+                        #[cfg(not(wasm_browser))]
+                        &socket_state.dns_resolver,
+                        relay.url.clone(),
+                        #[cfg(not(wasm_browser))]
+                        tls_config,
+                        #[cfg(not(wasm_browser))]
+                        socket_state.proxy_url.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(report) => Ok(ProbeReport::Https(report)),
+                        Err(err) => Err(e!(ProbeError::Https, err)),
+                    }
+                }
+                #[cfg(not(wasm_browser))]
+                Probe::QadIpv4 | Probe::QadIpv6 => unreachable!("must not be used"),
+            };
+            debug!(?report, "probe finished");
+            report
+        })
+        .await;
+        #[cfg(not(wasm_browser))]
+        if let Some(attempt) = attempt {
+            let outcome = match &result {
+                Ok(Ok(_)) => Outcome::Succeeded,
+                Ok(Err(ProbeError::Https {
+                    source: MeasureHttpsLatencyError::InvalidResponse { status, .. },
+                    ..
+                })) => Outcome::Http(status.as_u16()),
+                Ok(Err(_)) => Outcome::Failed,
+                Err(_) => Outcome::TimedOut,
+            };
+            attempt.finish(outcome, None);
+        }
+        result
     }
 }
 
@@ -648,7 +675,7 @@ async fn check_captive_portal(
 
 /// Returns the proper port based on the protocol of the probe.
 #[cfg(not(wasm_browser))]
-fn get_quic_port(relay: &RelayConfig) -> Option<u16> {
+pub(super) fn get_quic_port(relay: &RelayConfig) -> Option<u16> {
     if let Some(ref quic) = relay.quic {
         if quic.port == 0 {
             Some(DEFAULT_RELAY_QUIC_PORT)

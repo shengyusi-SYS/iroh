@@ -251,6 +251,7 @@ impl Builder {
             crypto_provider.clone(),
         );
         let static_config = StaticConfig {
+            observer: self.net_report_config.observer.clone(),
             server_config: tls_config.make_server_config(self.keylog)?,
             client_config: tls_config.make_client_config(self.keylog)?,
             tls_config,
@@ -1249,6 +1250,10 @@ impl Endpoint {
     }
 
     // # Getter methods for properties of this Endpoint itself.
+
+    pub(crate) fn network_observer(&self) -> &crate::network_observation::Observer {
+        &self.inner.static_config.observer
+    }
 
     /// Returns the secret_key of this endpoint.
     pub fn secret_key(&self) -> &SecretKey {

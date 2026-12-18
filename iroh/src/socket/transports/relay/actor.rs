@@ -37,6 +37,7 @@ use std::{
     },
 };
 
+use crate::network_observation::{Activity, Attempt, Observer, Outcome, Target};
 use backon::{Backoff, BackoffBuilder, ExponentialBuilder};
 use iroh_base::{EndpointId, RelayUrl, SecretKey};
 use iroh_relay::{
@@ -131,6 +132,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// All these are driven from the top-level [`ActiveRelayActor::run`] loop.
 #[derive(Debug)]
 struct ActiveRelayActor {
+    target: Option<Target>,
     // The inboxes and channels this actor communicates over.
     /// Inbox for messages which should be handled without any blocking.
     prio_inbox: mpsc::Receiver<ActiveRelayPrioMessage>,
@@ -196,6 +198,7 @@ enum ActiveRelayPrioMessage {
 /// Configuration needed to start an [`ActiveRelayActor`].
 #[derive(Debug)]
 struct ActiveRelayActorOptions {
+    target: Option<Target>,
     url: RelayUrl,
     prio_inbox_: mpsc::Receiver<ActiveRelayPrioMessage>,
     inbox: mpsc::Receiver<ActiveRelayMessage>,
@@ -269,6 +272,7 @@ enum DialError {
 impl ActiveRelayActor {
     fn new(opts: ActiveRelayActorOptions) -> Self {
         let ActiveRelayActorOptions {
+            target,
             url,
             prio_inbox_: prio_inbox,
             inbox,
@@ -281,6 +285,7 @@ impl ActiveRelayActor {
         } = opts;
         let relay_client_builder = Self::create_relay_builder(url.clone(), connection_opts);
         ActiveRelayActor {
+            target,
             prio_inbox,
             inbox,
             relay_datagrams_recv,
@@ -463,6 +468,17 @@ impl ActiveRelayActor {
             .run_connected(client)
             .instrument(info_span!("connected"))
             .await;
+        if let Some(target) = &self.target {
+            target.emit(
+                if res.is_ok() {
+                    Outcome::Closed
+                } else {
+                    Outcome::Disconnected
+                },
+                Duration::ZERO,
+                None,
+            );
+        }
         self.metrics.relay_conns_closed.inc();
         res
     }
@@ -565,8 +581,23 @@ impl ActiveRelayActor {
     // This is using `impl Future` to return a future without a reference to self.
     fn dial_relay(&self) -> impl Future<Output = Result<Client, DialError>> + use<> {
         let client_builder = self.relay_client_builder.clone();
+        let target = self.target.clone();
         async move {
-            match time::timeout(CONNECT_TIMEOUT, client_builder.connect()).await {
+            let attempt = Attempt::start(target);
+            let result = time::timeout(CONNECT_TIMEOUT, client_builder.connect()).await;
+            attempt.finish(
+                match &result {
+                    Ok(Ok(_)) => Outcome::Succeeded,
+                    Ok(Err(error)) => match FailureKind::from_connect(error) {
+                        FailureKind::AuthDenied { .. } => Outcome::Denied,
+                        FailureKind::NoCommonProtocolVersion => Outcome::Incompatible,
+                        FailureKind::Other => Outcome::Failed,
+                    },
+                    Err(_) => Outcome::TimedOut,
+                },
+                None,
+            );
+            match result {
                 Ok(Ok(client)) => Ok(client),
                 Ok(Err(err)) => Err(e!(DialError::Connect, err)),
                 Err(_) => Err(e!(DialError::Timeout {
@@ -985,6 +1016,7 @@ pub(super) struct RelayActor {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
+    pub observer: Observer,
     pub my_relay: HomeRelayWatch,
     pub secret_key: SecretKey,
     #[cfg(not(wasm_browser))]
@@ -1120,6 +1152,10 @@ impl FailureKind {
         else {
             return Self::Other;
         };
+        Self::from_connect(source)
+    }
+
+    fn from_connect(source: &ConnectError) -> Self {
         match source {
             ConnectError::Handshake {
                 source: handshake::Error::ServerDeniedAuth { reason, .. },
@@ -1427,6 +1463,7 @@ impl RelayActor {
         let (inbox_tx, inbox_rx) = mpsc::channel(64);
         let span = info_span!("active-relay", %url);
         let opts = ActiveRelayActorOptions {
+            target: Target::url(&self.config.observer, Activity::Relay, &url, None),
             url,
             prio_inbox_: prio_inbox_rx,
             inbox: inbox_rx,
@@ -1604,6 +1641,7 @@ mod tests {
     async fn close_all_active_relays_survives_a_cancelled_task() {
         let (relay_datagram_recv_queue, _recv_rx) = mpsc::channel(1);
         let config = Config {
+            observer: None,
             my_relay: Default::default(),
             secret_key: SecretKey::from_bytes(&[0u8; 32]),
             dns_resolver: DnsResolver::new(),
@@ -1633,6 +1671,7 @@ mod tests {
     async fn no_preferred_relay_demotes_home_relay() {
         let (relay_datagram_recv_queue, _recv_rx) = mpsc::channel(1);
         let config = Config {
+            observer: None,
             my_relay: Default::default(),
             secret_key: SecretKey::from_bytes(&[0u8; 32]),
             dns_resolver: DnsResolver::new(),
@@ -1692,6 +1731,7 @@ mod tests {
         span: tracing::Span,
     ) -> AbortOnDropHandle<()> {
         let opts = ActiveRelayActorOptions {
+            target: None,
             url,
             prio_inbox_: prio_inbox_rx,
             inbox: inbox_rx,
@@ -1824,6 +1864,7 @@ mod tests {
     ) {
         let (datagram_recv_tx, datagram_recv_rx) = mpsc::channel(16);
         let config = Config {
+            observer: None,
             my_relay: Default::default(),
             secret_key: SecretKey::from_bytes(&[1u8; 32]),
             dns_resolver: DnsResolver::new(),
@@ -2268,6 +2309,7 @@ mod tests {
         let (_send_datagram_tx, send_datagram_rx) = mpsc::channel(16);
         let (recv_datagram_tx, _recv_datagram_rx) = mpsc::channel(16);
         let opts = ActiveRelayActorOptions {
+            target: None,
             url,
             prio_inbox_: prio_inbox_rx,
             inbox: inbox_rx,

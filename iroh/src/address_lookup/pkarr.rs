@@ -54,6 +54,7 @@
 //! [`AddrFilter::unfiltered`]: crate::address_lookup::AddrFilter::unfiltered
 //! [`PkarrPublisherBuilder::addr_filter`]: PkarrPublisherBuilder::addr_filter
 
+use crate::network_observation::{Activity, Attempt, Outcome, Target};
 use std::sync::Arc;
 
 use iroh_base::{EndpointId, RelayUrl, SecretKey};
@@ -110,6 +111,26 @@ pub enum PkarrError {
     Encoding { source: EncodingError },
 }
 
+impl PkarrError {
+    fn outcome(&self) -> Outcome {
+        match self {
+            Self::HttpRequest { status, .. } => Outcome::Http(status.as_u16()),
+            Self::Verify { .. } | Self::Encoding { .. } | Self::HttpPayload { .. } => {
+                Outcome::InvalidRecord
+            }
+            _ => Outcome::Failed,
+        }
+    }
+}
+
+fn record_outcome(info: &EndpointInfo) -> Outcome {
+    if info.addrs().next().is_none() {
+        Outcome::NoAddress
+    } else {
+        Outcome::Succeeded
+    }
+}
+
 impl From<PkarrError> for AddressLookupError {
     fn from(err: PkarrError) -> Self {
         AddressLookupError::from_err_any("pkarr", err)
@@ -150,6 +171,7 @@ pub const DEFAULT_REPUBLISH_INTERVAL: Duration = Duration::from_secs(60 * 5);
 /// See [`PkarrPublisher::builder`].
 #[derive(Debug)]
 pub struct PkarrPublisherBuilder {
+    target: Option<Target>,
     pkarr_relay: Url,
     ttl: u32,
     republish_interval: Duration,
@@ -166,6 +188,7 @@ impl PkarrPublisherBuilder {
     fn new(pkarr_relay: Url) -> Self {
         Self {
             pkarr_relay,
+            target: None,
             ttl: DEFAULT_PKARR_TTL,
             republish_interval: DEFAULT_REPUBLISH_INTERVAL,
             filter: AddrFilter::relay_only(),
@@ -245,6 +268,7 @@ impl PkarrPublisherBuilder {
             self.ttl,
             self.republish_interval,
             self.filter,
+            self.target,
         )
     }
 }
@@ -263,6 +287,12 @@ impl AddressLookupBuilder for PkarrPublisherBuilder {
             self.proxy_url = endpoint.proxy_url().cloned();
         }
         let tls_config = endpoint.tls_config().clone();
+        self.target = Target::configured(Target::url(
+            endpoint.network_observer(),
+            Activity::PkarrPublish,
+            &self.pkarr_relay,
+            None,
+        ));
         Ok(self.build(endpoint.secret_key().clone(), tls_config))
     }
 }
@@ -318,6 +348,7 @@ impl PkarrPublisher {
         ttl: u32,
         republish_interval: Duration,
         addr_filter: AddrFilter,
+        target: Option<Target>,
     ) -> Self {
         debug!(
             "creating pkarr publisher that publishes to {}",
@@ -327,6 +358,7 @@ impl PkarrPublisher {
 
         let watchable = Watchable::default();
         let service = PublisherService {
+            target,
             ttl,
             watcher: watchable.watch(),
             secret_key,
@@ -375,6 +407,7 @@ impl AddressLookup for PkarrPublisher {
 /// Publish endpoint info to a pkarr relay.
 #[derive(derive_more::Debug, Clone)]
 struct PublisherService {
+    target: Option<Target>,
     #[debug("SecretKey")]
     secret_key: SecretKey,
     #[debug("PkarrClient")]
@@ -394,11 +427,14 @@ impl PublisherService {
                 break;
             }
             if let Some(info) = self.watcher.get() {
+                let attempt = Attempt::start(self.target.clone());
+                let outcome = record_outcome(&info);
                 match self.publish_current(info).await {
                     Err(err) => {
                         failed_attempts += 1;
                         // Retry after increasing timeout
                         let retry_after = Duration::from_secs(failed_attempts);
+                        attempt.finish(err.outcome(), Some(retry_after));
                         republish.as_mut().reset(Instant::now() + retry_after);
                         warn!(
                             err = %format!("{err:#}"),
@@ -409,6 +445,7 @@ impl PublisherService {
                         );
                     }
                     Ok(()) => {
+                        attempt.finish(outcome, Some(self.republish_interval));
                         failed_attempts = 0;
                         // Republish after fixed interval
                         republish
@@ -481,7 +518,10 @@ impl PkarrResolverBuilder {
             self.proxy_url,
         );
 
-        PkarrResolver { pkarr_client }
+        PkarrResolver {
+            pkarr_client,
+            target: None,
+        }
     }
 }
 
@@ -499,7 +539,14 @@ impl AddressLookupBuilder for PkarrResolverBuilder {
             self.proxy_url = endpoint.proxy_url().cloned();
         }
         let tls_config = endpoint.tls_config().clone();
-        Ok(self.build(tls_config))
+        let mut resolver = self.build(tls_config);
+        resolver.target = Target::configured(Target::url(
+            endpoint.network_observer(),
+            Activity::PkarrLookup,
+            &resolver.pkarr_client.pkarr_relay_url,
+            None,
+        ));
+        Ok(resolver)
     }
 }
 
@@ -517,6 +564,7 @@ impl AddressLookupBuilder for PkarrResolverBuilder {
 /// [`AddressLookupServices`]: super::AddressLookupServices
 #[derive(derive_more::Debug, Clone)]
 pub struct PkarrResolver {
+    target: Option<Target>,
     pkarr_client: PkarrRelayClient,
 }
 
@@ -561,10 +609,24 @@ impl AddressLookup for PkarrResolver {
         endpoint_id: EndpointId,
     ) -> Option<BoxStream<Result<AddressLookupItem, AddressLookupError>>> {
         let pkarr_client = self.pkarr_client.clone();
+        let target = self.target.clone();
         let fut = async move {
-            let signed_packet = pkarr_client.resolve(endpoint_id).await?;
-            let info = EndpointInfo::from_pkarr_signed_packet(&signed_packet)
-                .map_err(|err| AddressLookupError::from_err_any("pkarr", err))?;
+            let attempt = Attempt::start(target);
+            let signed_packet = match pkarr_client.resolve_record(endpoint_id).await {
+                Ok(packet) => packet,
+                Err(err) => {
+                    attempt.finish(err.outcome(), None);
+                    return Err(err.into());
+                }
+            };
+            let info = match EndpointInfo::from_pkarr_signed_packet(&signed_packet) {
+                Ok(info) => info,
+                Err(err) => {
+                    attempt.finish(Outcome::InvalidRecord, None);
+                    return Err(AddressLookupError::from_err_any("pkarr", err));
+                }
+            };
+            attempt.finish(record_outcome(&info), None);
             let item = AddressLookupItem::new(info, "pkarr", None);
             Ok(item)
         };
@@ -661,6 +723,10 @@ impl PkarrRelayClient {
         &self,
         endpoint_id: EndpointId,
     ) -> Result<SignedPacket, AddressLookupError> {
+        self.resolve_record(endpoint_id).await.map_err(Into::into)
+    }
+
+    async fn resolve_record(&self, endpoint_id: EndpointId) -> Result<SignedPacket, PkarrError> {
         let mut url = self.pkarr_relay_url.clone();
         url.path_segments_mut()
             .map_err(|_| {
@@ -680,8 +746,7 @@ impl PkarrRelayClient {
         if !response.status().is_success() {
             return Err(e!(PkarrError::HttpRequest {
                 status: response.status()
-            })
-            .into());
+            }));
         }
 
         let payload = response

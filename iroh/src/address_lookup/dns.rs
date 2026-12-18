@@ -1,5 +1,6 @@
 //! DNS endpoint discovery for iroh
 
+use crate::network_observation::{Attempt, Outcome, Target};
 use iroh_base::EndpointId;
 use iroh_dns::dns::DnsResolver;
 pub use iroh_dns::dns::{N0_DNS_ENDPOINT_ORIGIN_PROD, N0_DNS_ENDPOINT_ORIGIN_STAGING};
@@ -44,6 +45,7 @@ pub(crate) const DNS_STAGGERING_MS: &[u64] = &[200, 300, 600, 1000, 2000, 3000];
 /// [`Endpoint`]: crate::Endpoint
 #[derive(Debug)]
 pub struct DnsAddressLookup {
+    target: Option<Target>,
     origin_domain: String,
     dns_resolver: DnsResolver,
 }
@@ -67,6 +69,7 @@ impl DnsAddressLookupBuilder {
     /// Builds a [`DnsAddressLookup`] with the passed [`DnsResolver`].
     pub fn build(self) -> DnsAddressLookup {
         DnsAddressLookup {
+            target: None,
             dns_resolver: self.dns_resolver.unwrap_or_default(),
             origin_domain: self.origin_domain,
         }
@@ -106,7 +109,12 @@ impl AddressLookupBuilder for DnsAddressLookupBuilder {
         if self.dns_resolver.is_none() {
             self.dns_resolver = Some(endpoint.dns_resolver()?.clone());
         }
-        Ok(self.build())
+        let mut lookup = self.build();
+        lookup.target = Target::configured(Target::dns(
+            endpoint.network_observer(),
+            &lookup.origin_domain,
+        ));
+        Ok(lookup)
     }
 }
 
@@ -119,13 +127,24 @@ impl AddressLookup for DnsAddressLookup {
         let origin_domain = self.origin_domain.clone();
         let span =
             debug_span!("DnsAddressLookup", lookup_id=%endpoint_id.fmt_short(), %origin_domain);
+        let target = self.target.clone();
         let fut = async move {
+            let attempt = Attempt::start(target);
             trace!("starting DNS lookup");
             let endpoint_info = resolver
                 .lookup_endpoint_by_id_staggered(&endpoint_id, &origin_domain, DNS_STAGGERING_MS)
                 .await
                 .inspect_err(|err| debug!("DNS lookup failed: {err:#}"))
-                .map_err(|e| AddressLookupError::from_err_any("dns", e))?;
+                .map_err(|e| AddressLookupError::from_err_any("dns", e));
+            attempt.finish(
+                match &endpoint_info {
+                    Ok(info) if info.addrs().next().is_none() => Outcome::NoAddress,
+                    Ok(_) => Outcome::Succeeded,
+                    Err(_) => Outcome::ResolveFailed,
+                },
+                None,
+            );
+            let endpoint_info = endpoint_info?;
             debug!(info=?endpoint_info, "DNS lookup success");
             Ok(AddressLookupItem::new(endpoint_info, "dns", None))
         }

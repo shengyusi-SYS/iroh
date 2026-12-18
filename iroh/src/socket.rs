@@ -237,6 +237,7 @@ impl Drop for EndpointInner {
 /// Configuration for a [`noq::Endpoint`] that cannot be changed at runtime.
 #[derive(derive_more::Debug)]
 pub(crate) struct StaticConfig {
+    pub(crate) observer: crate::network_observation::Observer,
     pub(crate) tls_config: tls::TlsConfig,
     #[debug("QuicServerConifg")]
     pub(crate) server_config: QuicServerConfig,
@@ -930,6 +931,7 @@ impl EndpointInner {
         let ipv6_reported = Arc::new(AtomicBool::new(false));
 
         let relay_actor_config = RelayActorConfig {
+            observer: net_report_config.observer.clone(),
             my_relay: HomeRelayWatch::default(),
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
@@ -2218,6 +2220,7 @@ mod tests {
             crypto_provider.clone(),
         );
         let static_config = StaticConfig {
+            observer: None,
             server_config: tls_config.make_server_config(false).unwrap(),
             client_config: tls_config.make_client_config(false).unwrap(),
             tls_config,
@@ -2634,6 +2637,7 @@ mod tests {
         );
         let keylog = true;
         let static_config = StaticConfig {
+            observer: None,
             server_config: tls_config.make_server_config(keylog).unwrap(),
             client_config: tls_config.make_client_config(keylog).unwrap(),
             tls_config,

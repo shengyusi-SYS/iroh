@@ -82,10 +82,13 @@ enum QadProbeError {
 /// Configuration for the net report component.
 ///
 /// Controls which probes and checks are performed when generating network reports.
-/// All options default to `true`.
+/// All probes default to enabled. Observation is opt-in.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NetReportConfig {
+    /// Optional local observer for probes, relay sessions and address services.
+    pub observer: Option<Arc<dyn crate::network_observation::NetworkObserver>>,
+
     /// Run HTTPS latency probes against relay servers.
     ///
     /// HTTPS latency probes perform an empty HTTPS GET request to each configured
@@ -114,6 +117,7 @@ impl NetReportConfig {
     /// Creates a minimal configuration that disables all optional probes and checks.
     pub fn minimal() -> Self {
         Self {
+            observer: None,
             https_probes: false,
             captive_portal_check: false,
         }
@@ -123,6 +127,7 @@ impl NetReportConfig {
 impl Default for NetReportConfig {
     fn default() -> Self {
         Self {
+            observer: None,
             https_probes: true,
             captive_portal_check: true,
         }
@@ -270,6 +275,7 @@ impl Client {
 
         #[cfg(not(wasm_browser))]
         let socket_state = SocketState {
+            observer: opts.user_config.observer.clone(),
             quic_client,
             dns_resolver,
             proxy_url: opts.proxy_url,
@@ -513,8 +519,15 @@ impl Client {
                 v4_buf.spawn(
                     cancel_v4
                         .child_token()
-                        .run_until_cancelled_owned(time::timeout(
-                            PROBES_TIMEOUT,
+                        .run_until_cancelled_owned(observe_qad(
+                            reportgen::get_quic_port(&relay).and_then(|port| {
+                                crate::network_observation::Target::url(
+                                    &self.socket_state.observer,
+                                    crate::network_observation::Activity::QadV4,
+                                    &relay.url,
+                                    Some(port),
+                                )
+                            }),
                             run_probe_v4(relay, quic_client, dns_resolver, inner_token),
                         ))
                         .instrument(info_span!("QADv4", %relay_url)),
@@ -530,8 +543,15 @@ impl Client {
                 v6_buf.spawn(
                     cancel_v6
                         .child_token()
-                        .run_until_cancelled_owned(time::timeout(
-                            PROBES_TIMEOUT,
+                        .run_until_cancelled_owned(observe_qad(
+                            reportgen::get_quic_port(&relay).and_then(|port| {
+                                crate::network_observation::Target::url(
+                                    &self.socket_state.observer,
+                                    crate::network_observation::Activity::QadV6,
+                                    &relay.url,
+                                    Some(port),
+                                )
+                            }),
                             run_probe_v6(relay, quic_client, dns_resolver, inner_token),
                         ))
                         .instrument(info_span!("QADv6", %relay_url)),
@@ -820,6 +840,24 @@ impl Client {
         self.reports.prev.insert(now, r.clone());
         self.reports.last = Some(r.clone());
     }
+}
+
+#[cfg(not(wasm_browser))]
+async fn observe_qad<T>(
+    target: Option<crate::network_observation::Target>,
+    probe: impl Future<Output = Result<T, QadProbeError>>,
+) -> Result<Result<T, QadProbeError>, time::Elapsed> {
+    use crate::network_observation::{Attempt, Outcome};
+    let attempt = Attempt::start(target);
+    let result = time::timeout(PROBES_TIMEOUT, probe).await;
+    let outcome = match &result {
+        Ok(Ok(_)) => Outcome::Succeeded,
+        Ok(Err(QadProbeError::GetRelayAddr { .. })) => Outcome::ResolveFailed,
+        Ok(Err(_)) => Outcome::Failed,
+        Err(_) => Outcome::TimedOut,
+    };
+    attempt.finish(outcome, None);
+    result
 }
 
 #[cfg(not(wasm_browser))]

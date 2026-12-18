@@ -279,6 +279,7 @@ pub mod defaults;
 pub mod endpoint;
 pub mod metrics;
 mod net_report;
+pub mod network_observation;
 pub mod protocol;
 
 pub use endpoint::{Endpoint, RelayMode};
