@@ -12,7 +12,7 @@ use bytes::Bytes;
 use iroh_base::{CustomAddr, EndpointId, RelayUrl, TransportAddr};
 use iroh_relay::RelayMap;
 use n0_watcher::Watcher;
-use relay::{RelayNetworkChangeSender, RelaySender};
+use relay::RelaySender;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, instrument, trace, warn};
 
@@ -36,7 +36,8 @@ pub(crate) use self::ip::Config as IpConfig;
 #[cfg(not(wasm_browser))]
 use self::ip::{IpNetworkChangeSender, IpTransports, IpTransportsSender};
 pub(crate) use self::relay::{
-    HomeRelayWatch, RelayActorConfig, RelayConnectionFailure, RelayConnectionState, RelayTransport,
+    HomeRelayWatch, RelayActorConfig, RelayConnectionFailure, RelayConnectionState, RelayControl,
+    RelayTransport,
 };
 
 /// How many times all transports may error on `poll_recv` before we give up.
@@ -478,6 +479,10 @@ impl Transports {
             .map(|transport| transport.create_sender())
     }
 
+    pub(super) fn relay_control(&self) -> Option<RelayControl> {
+        self.relay.first().map(RelayTransport::control)
+    }
+
     /// Handles potential changes to the underlying network conditions.
     pub(crate) fn create_network_change_sender(&self) -> NetworkChangeSender {
         NetworkChangeSender {
@@ -487,11 +492,7 @@ impl Transports {
                 .iter()
                 .map(|t| t.create_network_change_sender())
                 .collect(),
-            relay: self
-                .relay
-                .iter()
-                .map(|t| t.create_network_change_sender())
-                .collect(),
+            relay: self.relay.iter().map(RelayTransport::control).collect(),
         }
     }
 }
@@ -500,7 +501,7 @@ impl Transports {
 pub(crate) struct NetworkChangeSender {
     #[cfg(not(wasm_browser))]
     ip: Vec<IpNetworkChangeSender>,
-    relay: Vec<RelayNetworkChangeSender>,
+    relay: Vec<RelayControl>,
 }
 
 impl NetworkChangeSender {

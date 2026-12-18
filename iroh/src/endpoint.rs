@@ -926,6 +926,26 @@ pub enum EndpointError {
     Closed,
 }
 
+/// The outcome of an unsuccessful [relay ping](Endpoint::ping_relay).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[non_exhaustive]
+pub enum RelayPingError {
+    /// The relay refused this endpoint's credentials.
+    #[display("relay denied authentication")]
+    Denied,
+    /// No shared relay protocol version.
+    #[display("incompatible relay protocol")]
+    Incompatible,
+    /// The relay connection or ping timed out.
+    #[display("relay timed out")]
+    TimedOut,
+    /// The relay transport is disabled, closed or unreachable.
+    #[display("relay unavailable")]
+    Unavailable,
+}
+
+impl std::error::Error for RelayPingError {}
+
 /// Controls an iroh endpoint, establishing connections with other endpoints.
 ///
 /// This is the main API interface to create connections to, and accept connections from
@@ -1080,6 +1100,20 @@ impl Endpoint {
             return None;
         }
         self.inner.remove_relay(relay).await
+    }
+
+    /// Measures one Ping/Pong round trip using this endpoint's relay identity.
+    ///
+    /// Reuses the connection to this relay or dials it on demand. The measurement
+    /// excludes connection setup and does not change the home relay. Concurrent
+    /// requests to the same relay can share one round trip.
+    pub async fn ping_relay(&self, url: RelayUrl) -> Result<std::time::Duration, RelayPingError> {
+        self.inner
+            .relay_control
+            .as_ref()
+            .ok_or(RelayPingError::Unavailable)?
+            .ping(url)
+            .await
     }
 
     /// Adds an external address on which this endpoint is directly reachable.
@@ -2278,6 +2312,52 @@ mod tests {
     };
 
     const TEST_ALPN: &[u8] = b"n0/iroh/test";
+
+    #[tokio::test]
+    async fn relay_ping_reuses_identity_and_connection() -> Result {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct AllowDevice(EndpointId, AtomicUsize);
+
+        impl iroh_relay::server::AccessControl for AllowDevice {
+            async fn on_connect(&self, request: &iroh_relay::server::ClientRequest) -> Access {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                if request.endpoint_id() == self.0 {
+                    Access::Allow
+                } else {
+                    Access::Deny { reason: None }
+                }
+            }
+        }
+
+        let key = SecretKey::generate();
+        let allow = Arc::new(AllowDevice(key.public(), AtomicUsize::new(0)));
+        let (map, home, _home) = run_relay_server_with_access(false, allow.clone()).await?;
+        let (_, other, _other) = run_relay_server_with_access(false, allow.clone()).await?;
+        let ep = Endpoint::builder(presets::Minimal)
+            .secret_key(key)
+            .relay_mode(RelayMode::Custom(map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .bind()
+            .await?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            ep.online().await;
+            let (a, b) = tokio::join!(ep.ping_relay(home.clone()), ep.ping_relay(home.clone()));
+            a.unwrap();
+            b.unwrap();
+            assert_eq!(allow.1.load(Ordering::Relaxed), 1);
+            ep.ping_relay(other.clone()).await.unwrap();
+            ep.ping_relay(other).await.unwrap();
+            ep.ping_relay(home.clone()).await.unwrap();
+            assert_eq!(allow.1.load(Ordering::Relaxed), 2);
+            assert_eq!(ep.addr().relay_urls().next(), Some(&home));
+        })
+        .await
+        .std_context("relay ping")?;
+        ep.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     #[traced_test]
@@ -4427,6 +4507,10 @@ mod tests {
             auth_denied_reason.as_deref(),
             Some(DENIAL_REASON),
             "auth_denied_reason did not recognise a relay-side denial (error was: {auth_err})"
+        );
+        assert_eq!(
+            bad_ep.ping_relay(relay_url.clone()).await,
+            Err(super::RelayPingError::Denied)
         );
 
         // Correct token: the endpoint reaches the connected state.

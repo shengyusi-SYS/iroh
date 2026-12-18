@@ -64,7 +64,13 @@ use url::Url;
 use super::RelaySendReceiver;
 #[cfg(not(wasm_browser))]
 use crate::dns::DnsResolver;
-use crate::{endpoint::RelayStatus, net_report::Report, socket::Metrics as SocketMetrics};
+use crate::{
+    endpoint::{RelayPingError, RelayStatus},
+    net_report::Report,
+    socket::Metrics as SocketMetrics,
+};
+
+type PingReply = oneshot::Sender<Result<Duration, RelayPingError>>;
 
 /// How long a non-home relay connection needs to be idle (last written to) before we close it.
 const RELAY_INACTIVE_CLEANUP_TIME: Duration = Duration::from_secs(60);
@@ -86,7 +92,7 @@ const SEND_DATAGRAM_BATCH_SIZE: usize = 20;
 ///
 /// This includes DNS, dialing the server, upgrading the connection, and completing the
 /// handshake.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Time after which the [`ActiveRelayActor`] will drop undeliverable datagrams.
 ///
@@ -133,6 +139,10 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 struct ActiveRelayActor {
     target: Option<Target>,
+    /// Requests arriving during a dial or an outstanding ping share one sample.
+    ping_waiters: Vec<PingReply>,
+    /// A probe alone may borrow the normal idle window, but must not start a retry loop.
+    probe_only: bool,
     // The inboxes and channels this actor communicates over.
     /// Inbox for messages which should be handled without any blocking.
     prio_inbox: mpsc::Receiver<ActiveRelayPrioMessage>,
@@ -175,13 +185,14 @@ enum ActiveRelayMessage {
     /// socket with an IP address in this list the relay server will be pinged.  If the
     /// connection uses a local socket with an IP address not in this list the server will
     /// always re-connect.
-    CheckConnection { local_ips: Vec<IpAddr> },
+    CheckConnection {
+        local_ips: Vec<IpAddr>,
+    },
     /// Sets this relay as the home relay, or not.
     SetHomeRelay(bool),
     #[cfg(test)]
     GetLocalAddr(oneshot::Sender<Option<SocketAddr>>),
-    #[cfg(test)]
-    PingServer(oneshot::Sender<()>),
+    PingServer(PingReply),
 }
 
 /// Messages for the [`ActiveRelayActor`] which should never block.
@@ -235,6 +246,26 @@ enum RelayConnectionError {
     Established { source: RunError },
 }
 
+impl RelayConnectionError {
+    fn ping_error(&self) -> RelayPingError {
+        use RelayPingError::*;
+        match self {
+            Self::Dial { source, .. } => match source {
+                DialError::Timeout { .. } => TimedOut,
+                DialError::Connect { source, .. } => match FailureKind::from_connect(source) {
+                    FailureKind::AuthDenied { .. } => Denied,
+                    FailureKind::NoCommonProtocolVersion => Incompatible,
+                    FailureKind::Other => Unavailable,
+                },
+            },
+            Self::Handshake { source, .. } | Self::Established { source, .. } => match source {
+                RunError::PingTimeout { .. } | RunError::SendTimeout { .. } => TimedOut,
+                _ => Unavailable,
+            },
+        }
+    }
+}
+
 #[allow(missing_docs)]
 #[stack_error(derive, add_meta)]
 enum RunError {
@@ -286,6 +317,8 @@ impl ActiveRelayActor {
         let relay_client_builder = Self::create_relay_builder(url.clone(), connection_opts);
         ActiveRelayActor {
             target,
+            ping_waiters: Vec::new(),
+            probe_only: false,
             prio_inbox,
             inbox,
             relay_datagrams_recv,
@@ -342,6 +375,12 @@ impl ActiveRelayActor {
 
         while let Err(err) = self.run_once().await {
             debug!("{err:#}");
+            if !self.ping_waiters.is_empty() {
+                self.finish_ping(Err(err.ping_error()));
+            }
+            if self.probe_only && self.relay_datagrams_send.is_empty() {
+                break;
+            }
             let was_established = matches!(err, RelayConnectionError::Established { .. });
             let last_failure = Some(Arc::new(RelayConnectionFailure::new(err)));
             self.my_relay.set_status(
@@ -407,6 +446,10 @@ impl ActiveRelayActor {
                         return false;
                     };
                     self.handle_msg_while_disconnected(msg);
+                    // An explicit ping requests a fresh attempt, even during backoff.
+                    if !self.ping_waiters.is_empty() {
+                        return true;
+                    }
                 }
                 _ = &mut self.inactive_timeout, if !self.is_home_relay => {
                     debug!(?RELAY_INACTIVE_CLEANUP_TIME, "Inactive, exiting.");
@@ -428,10 +471,13 @@ impl ActiveRelayActor {
             ActiveRelayMessage::GetLocalAddr(sender) => {
                 sender.send(None).ok();
             }
-            #[cfg(test)]
-            ActiveRelayMessage::PingServer(sender) => {
-                drop(sender);
-            }
+            ActiveRelayMessage::PingServer(sender) => self.ping_waiters.push(sender),
+        }
+    }
+
+    fn finish_ping(&mut self, result: Result<Duration, RelayPingError>) {
+        for reply in self.ping_waiters.drain(..) {
+            reply.send(result).ok();
         }
     }
 
@@ -490,6 +536,9 @@ impl ActiveRelayActor {
     }
 
     fn set_home_relay(&mut self, is_home: bool) {
+        if is_home {
+            self.probe_only = false;
+        }
         let prev = std::mem::replace(&mut self.is_home_relay, is_home);
         if self.is_home_relay != prev {
             event!(
@@ -556,10 +605,11 @@ impl ActiveRelayActor {
                     self.handle_msg_while_disconnected(msg);
                 }
                 _ = send_datagram_flush.tick() => {
-                    self.reset_inactive_timeout();
                     let mut logged = false;
                     while self.relay_datagrams_send.try_recv().is_ok() {
                         if !logged {
+                            self.reset_inactive_timeout();
+                            self.probe_only = false;
                             debug!(?UNDELIVERABLE_DATAGRAM_TIMEOUT, "Dropping datagrams to send.");
                             logged = true;
                         }
@@ -634,8 +684,7 @@ impl ActiveRelayActor {
             pong_pending: None,
             established: false,
             rate_limited: false,
-            #[cfg(test)]
-            test_pong: None,
+            probe: None,
         };
 
         // A buffer to pass through multiple datagrams at once as an optimisation.
@@ -675,6 +724,10 @@ impl ActiveRelayActor {
                 }
                 _ = ping_interval.tick() => {
                     let data = state.ping_tracker.new_ping();
+                    // Requests queued during the handshake use the initial keepalive.
+                    if !self.ping_waiters.is_empty() && state.probe.is_none() {
+                        state.probe = Some((data, Instant::now()));
+                    }
                     let fut = client_sink.send(ClientToRelayMsg::Ping(data));
                     self.run_sending(fut, &mut state, &mut client_stream).await?;
                 }
@@ -711,10 +764,16 @@ impl ActiveRelayActor {
                             let addr = client_stream.local_addr();
                             sender.send(addr).ok();
                         }
-                        #[cfg(test)]
-                        ActiveRelayMessage::PingServer(sender) => {
+                        ActiveRelayMessage::PingServer(reply) => {
+                            self.ping_waiters.retain(|w| !w.is_closed());
+                            self.ping_waiters.push(reply);
+                            if self.ping_waiters.len() > 1 {
+                                continue;
+                            }
+                            self.reset_inactive_timeout();
+                            // Keep manual samples independent of the liveness deadline.
                             let data = rand::random();
-                            state.test_pong = Some((data, sender));
+                            state.probe = Some((data, Instant::now()));
                             let fut = client_sink.send(ClientToRelayMsg::Ping(data));
                             self.run_sending(fut, &mut state, &mut client_stream).await?;
                         }
@@ -728,6 +787,7 @@ impl ActiveRelayActor {
                         warn!("Datagram inbox closed, shutdown");
                         break Ok(());
                     };
+                    self.probe_only = false;
                     self.reset_inactive_timeout();
                     // TODO(frando): can we avoid the clone here?
                     let metrics = self.metrics.clone();
@@ -827,15 +887,11 @@ impl ActiveRelayActor {
             }
             RelayToClientMsg::Ping(data) => state.pong_pending = Some(data),
             RelayToClientMsg::Pong(data) => {
-                #[cfg(test)]
+                if let Some((nonce, sent)) = state.probe
+                    && nonce == data
                 {
-                    if let Some((expected_data, sender)) = state.test_pong.take() {
-                        if data == expected_data {
-                            sender.send(()).ok();
-                        } else {
-                            state.test_pong = Some((expected_data, sender));
-                        }
-                    }
+                    self.finish_ping(Ok(sent.elapsed()));
+                    state.probe = None;
                 }
                 state.ping_tracker.pong_received(data);
                 state.established = true;
@@ -964,8 +1020,7 @@ struct ConnectedRelayState {
     ///
     /// Used to count each affected connection only once.
     rate_limited: bool,
-    #[cfg(test)]
-    test_pong: Option<([u8; 8], oneshot::Sender<()>)>,
+    probe: Option<([u8; 8], Instant)>,
 }
 
 impl ConnectedRelayState {
@@ -979,6 +1034,10 @@ impl ConnectedRelayState {
 }
 
 pub(super) enum RelayActorMessage {
+    Ping {
+        url: RelayUrl,
+        reply: PingReply,
+    },
     MaybeCloseRelaysOnRebind,
     NetworkChange {
         report: Report,
@@ -1163,7 +1222,8 @@ impl FailureKind {
             } => Self::AuthDenied {
                 reason: reason.clone(),
             },
-            ConnectError::NoCommonProtocolVersion { .. } => Self::NoCommonProtocolVersion,
+            ConnectError::NoCommonProtocolVersion { .. }
+            | ConnectError::BadVersionHeader { .. } => Self::NoCommonProtocolVersion,
             _ => Self::Other,
         }
     }
@@ -1285,6 +1345,18 @@ impl RelayActor {
 
     async fn handle_msg(&mut self, msg: RelayActorMessage) {
         match msg {
+            RelayActorMessage::Ping { url, reply } => {
+                if let Some(active) = self.active_relays.get(&url) {
+                    // Never block routing to other relays on a full control queue.
+                    active
+                        .inbox_addr
+                        .try_send(ActiveRelayMessage::PingServer(reply))
+                        .ok();
+                } else {
+                    let handle = self.start_active_relay(url.clone(), Some(reply));
+                    self.active_relays.insert(url, handle);
+                }
+            }
             RelayActorMessage::NetworkChange { report } => {
                 self.on_network_change(report).await;
             }
@@ -1423,7 +1495,7 @@ impl RelayActor {
         match self.active_relays.get(&url) {
             Some(e) => e.clone(),
             None => {
-                let handle = self.start_active_relay(url.clone());
+                let handle = self.start_active_relay(url.clone(), None);
                 if Some(&url) == self.config.my_relay.get().as_ref().map(RelayStatus::url)
                     && let Err(err) = handle
                         .inbox_addr
@@ -1438,7 +1510,7 @@ impl RelayActor {
         }
     }
 
-    fn start_active_relay(&mut self, url: RelayUrl) -> ActiveRelayHandle {
+    fn start_active_relay(&mut self, url: RelayUrl, probe: Option<PingReply>) -> ActiveRelayHandle {
         debug!(?url, "Adding relay connection");
 
         let auth_token = self
@@ -1474,7 +1546,11 @@ impl RelayActor {
             metrics: self.config.metrics.clone(),
             my_relay: self.config.my_relay.clone(),
         };
-        let actor = ActiveRelayActor::new(opts);
+        let mut actor = ActiveRelayActor::new(opts);
+        if let Some(reply) = probe {
+            actor.probe_only = true;
+            actor.ping_waiters.push(reply);
+        }
         self.active_relay_tasks.spawn(
             async move {
                 actor.run().await;
@@ -1633,6 +1709,20 @@ mod tests {
         Report, UNDELIVERABLE_DATAGRAM_TIMEOUT,
     };
     use crate::{dns::DnsResolver, metrics::SocketMetrics, test_utils};
+
+    async fn wait_for_relay(inbox: &mpsc::Sender<ActiveRelayMessage>) -> Result {
+        let (tx, rx) = oneshot::channel();
+        inbox
+            .send(ActiveRelayMessage::PingServer(tx))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .std_context("relay ping timed out")?
+            .std_context("relay actor stopped")?
+            .std_context("relay ping failed")?;
+        Ok(())
+    }
 
     /// Abort stands in for the runtime drop that triggers this in the wild:
     /// `join_next` yields a cancelled `JoinError` either way.
@@ -2026,22 +2116,7 @@ mod tests {
             info_span!("actor-under-test"),
         );
 
-        // Wait until the actor is connected to the relay server.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let (tx, rx) = oneshot::channel();
-                inbox_tx.send(ActiveRelayMessage::PingServer(tx)).await.ok();
-                if tokio::time::timeout(Duration::from_millis(200), rx)
-                    .await
-                    .map(|resp| resp.is_ok())
-                    .unwrap_or_default()
-                {
-                    break;
-                }
-            }
-        })
-        .await
-        .std_context("timeout")?;
+        wait_for_relay(&inbox_tx).await?;
 
         assert_eq!(metrics.relay_conns_success.get(), 1);
         assert_eq!(
@@ -2189,21 +2264,7 @@ mod tests {
             Default::default(),
             info_span!("actor-under-test"),
         );
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let (tx, rx) = oneshot::channel();
-                inbox_tx.send(ActiveRelayMessage::PingServer(tx)).await.ok();
-                if tokio::time::timeout(Duration::from_millis(200), rx)
-                    .await
-                    .map(|resp| resp.is_ok())
-                    .unwrap_or_default()
-                {
-                    break;
-                }
-            }
-        })
-        .await
-        .std_context("timeout")?;
+        wait_for_relay(&inbox_tx).await?;
 
         freeze_tx.send(()).ok();
         let _frozen_streams = proxy

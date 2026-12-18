@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info_span, warn};
 
 use super::{RecvInfo, Transmit};
-use crate::endpoint::RelayStatus;
+use crate::endpoint::{RelayPingError, RelayStatus};
 
 mod actor;
 
@@ -223,8 +223,8 @@ impl RelayTransport {
         self.my_relay.watch()
     }
 
-    pub(super) fn create_network_change_sender(&self) -> RelayNetworkChangeSender {
-        RelayNetworkChangeSender {
+    pub(super) fn control(&self) -> RelayControl {
+        RelayControl {
             sender: self.actor_sender.clone(),
         }
     }
@@ -253,11 +253,21 @@ impl RelayTransport {
 }
 
 #[derive(Debug)]
-pub(super) struct RelayNetworkChangeSender {
+pub(crate) struct RelayControl {
     sender: mpsc::Sender<RelayActorMessage>,
 }
 
-impl RelayNetworkChangeSender {
+impl RelayControl {
+    pub(crate) async fn ping(&self, url: RelayUrl) -> Result<std::time::Duration, RelayPingError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.send_relay_actor(RelayActorMessage::Ping { url, reply });
+        let budget = actor::CONNECT_TIMEOUT + iroh_relay::PingTracker::default().max_timeout();
+        n0_future::time::timeout(budget, result)
+            .await
+            .map_err(|_| RelayPingError::TimedOut)?
+            .unwrap_or(Err(RelayPingError::Unavailable))
+    }
+
     pub(super) fn on_network_change(&self, report: &crate::socket::Report) {
         self.send_relay_actor(RelayActorMessage::NetworkChange {
             report: report.clone(),

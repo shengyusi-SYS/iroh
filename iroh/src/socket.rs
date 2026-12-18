@@ -214,6 +214,7 @@ pub(crate) struct EndpointInner {
     actor_task: Mutex<Option<AbortOnDropHandle<()>>>,
     /// Channel to send to the internal actor.
     actor_sender: mpsc::Sender<ActorMessage>,
+    pub(crate) relay_control: Option<transports::RelayControl>,
     // noq endpoint
     endpoint: noq::Endpoint,
     // Runtime used by noq
@@ -1036,6 +1037,7 @@ impl EndpointInner {
         endpoint_config.grease_quic_bit(false);
 
         let local_addrs_watch = transports.local_addrs_watch();
+        let relay_control = transports.relay_control();
         let transports_network_change = transports.create_network_change_sender();
 
         let runtime = Arc::new(Runtime::new(secret_key.public()));
@@ -1127,6 +1129,7 @@ impl EndpointInner {
         Ok(EndpointInner {
             sock,
             actor_sender,
+            relay_control,
             actor_task,
             endpoint,
             runtime,
