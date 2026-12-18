@@ -1190,10 +1190,29 @@ impl Connection<HandshakeCompleted> {
         local: CustomAddr,
         remote: CustomAddr,
     ) -> Result<PathId, PathError> {
-        let path = transports::FourTuple::Custom {
+        self.open_backup_path(transports::FourTuple::Custom {
             local: Some(local),
             remote,
-        };
+        })
+        .await
+    }
+
+    /// Opens or reuses a relay path to this connection's peer.
+    ///
+    /// The QUIC client can revalidate a previously used relay after an outage
+    /// while a direct path stays active. The new path starts as a backup and
+    /// opening it leaves both endpoints' home relay selection unchanged.
+    #[cfg(feature = "unstable-custom-transports")]
+    pub async fn open_relay_path(&self, url: RelayUrl) -> Result<PathId, PathError> {
+        self.open_backup_path(transports::FourTuple::Relay {
+            url,
+            endpoint_id: self.remote_id(),
+        })
+        .await
+    }
+
+    #[cfg(feature = "unstable-custom-transports")]
+    async fn open_backup_path(&self, path: transports::FourTuple) -> Result<PathId, PathError> {
         let mapped = self.data.mapped_addrs.to_mapped_tuple(&path);
         let path = self
             .inner
