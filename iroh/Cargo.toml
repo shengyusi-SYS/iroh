@@ -74,6 +74,7 @@ axum = { version = "0.8", optional = true }
 
 # non-wasm-in-browser dependencies
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
+stun-types = { version = "2.0.5", optional = true }
 portmapper = { version = "0.20.2", optional = true, default-features = false }
 noq = { version = "1.7.0", default-features = false, features = ["runtime-tokio", "rustls"] }
 tokio = { version = "1", features = [
@@ -167,6 +168,8 @@ tls-aws-lc-rs = ["noq/aws-lc-rs", "iroh-relay/tls-aws-lc-rs", "iroh-dns/tls-aws-
 unstable-custom-transports = []
 # Unstable: API to access an endpoint's NetReport (may change without notice)
 unstable-net-report = []
+# Explicit address probes on the endpoint's own UDP sockets.
+unstable-address-discovery = ["dep:stun-types"]
 
 [package.metadata.docs.rs]
 all-features = true

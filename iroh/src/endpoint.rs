@@ -1536,6 +1536,73 @@ impl Endpoint {
             .collect()
     }
 
+    /// Watch for major network changes that rebind the endpoint's IP sockets.
+    /// Independent address discovery clients should discard observations and
+    /// restart probes whenever the value changes.
+    #[cfg(all(not(wasm_browser), feature = "unstable-address-discovery"))]
+    pub fn network_epoch(&self) -> impl Watcher<Value = u64> + use<> {
+        self.inner.network_epoch.watch()
+    }
+
+    /// Open an independent QUIC address discovery session on this endpoint.
+    /// The server name is checked against the configured TLS trust roots. Dropping
+    /// the stream releases the connection. No relay is added or advertised.
+    ///
+    /// The caller decides which observations to trust and when to add/remove
+    /// them via [`Self::add_external_addr`] and [`Self::remove_external_addr`].
+    #[cfg(all(not(wasm_browser), feature = "unstable-address-discovery"))]
+    pub async fn observe_address(
+        &self,
+        server: SocketAddr,
+        name: &str,
+    ) -> Result<
+        impl n0_future::Stream<Item = SocketAddr> + Unpin + Send + use<>,
+        iroh_relay::quic::Error,
+    > {
+        use futures_util::StreamExt;
+        let client = iroh_relay::quic::QuicClient::new(
+            self.inner.noq_endpoint().clone(),
+            self.tls_config().clone(),
+        );
+        let conn = client.create_conn(server, name).await?;
+        // A watch receiver alone doesn't keep the connection alive. Waiting
+        // for closure also ends the stream even if the sender is still held.
+        let addresses = conn
+            .observed_external_addr()
+            .map(|addr| SocketAddr::new(addr.ip().to_canonical(), addr.port()))
+            .take_until(async move { conn.closed().await });
+        Ok(Box::pin(addresses))
+    }
+
+    /// Request a STUN Binding using the same UDP socket as direct QUIC traffic.
+    /// This is a single, unauthenticated observation. Only query trusted servers.
+    /// The caller must supply a deadline. Cancellation removes the pending request.
+    #[cfg(all(not(wasm_browser), feature = "unstable-address-discovery"))]
+    pub async fn stun_binding(&self, server: SocketAddr) -> std::io::Result<SocketAddr> {
+        use std::io;
+        if self.is_closed() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let server = SocketAddr::new(server.ip().to_canonical(), server.port());
+        if !crate::socket::stun::valid_addr(server) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let routes = &self.inner.stun;
+        let client = routes
+            .iter()
+            .find(|s| s.config.is_valid_send_addr(None, server))
+            .or_else(|| {
+                routes
+                    .iter()
+                    .find(|s| s.config.is_valid_default_addr(None, server))
+            })
+            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        tokio::select! {
+            result = client.binding(server) => result,
+            _ = self.closed() => Err(io::ErrorKind::NotConnected.into()),
+        }
+    }
+
     // # Methods for less common getters.
     //
     // Partially they return things passed into the builder.
@@ -4412,5 +4479,96 @@ mod tests {
         );
 
         Ok(())
+    }
+}
+
+#[cfg(all(
+    test,
+    with_crypto_provider,
+    not(wasm_browser),
+    feature = "unstable-address-discovery"
+))]
+mod address_discovery_tests {
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        time::Duration,
+    };
+
+    use iroh_relay::{server, tls::CaTlsConfig};
+    use n0_future::StreamExt;
+    use tokio::{net::UdpSocket, time::timeout};
+
+    use stun_types::{
+        attribute::XorMappedAddress,
+        message::{Message, MessageWriteVec},
+        prelude::*,
+    };
+
+    use crate::{Endpoint, Watcher, endpoint::presets};
+
+    #[tokio::test]
+    async fn independent_probes_share_the_endpoint_port_without_adding_relays() {
+        let (certs, crypto) = server::testing::self_signed_tls_certs_and_config();
+        let mut config = server::testing::server_config();
+        config.relay = None;
+        let quic = config.quic.as_mut().unwrap();
+        quic.bind_addr = (Ipv4Addr::LOCALHOST, 0).into();
+        quic.server_config = Some(crypto);
+        let qad = server::Server::spawn(config).await.unwrap();
+        let ep = Endpoint::builder(presets::Minimal)
+            .ca_tls_config(CaTlsConfig::custom_roots(certs))
+            .bind()
+            .await
+            .unwrap();
+        let port = ep
+            .bound_sockets()
+            .iter()
+            .find(|addr| addr.is_ipv4())
+            .unwrap()
+            .port();
+        let expected = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let stun = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let server = stun.local_addr().unwrap();
+        timeout(Duration::from_secs(5), async {
+            let mut observations = ep
+                .observe_address(qad.quic_addr().unwrap(), "localhost")
+                .await
+                .unwrap();
+            assert_eq!(observations.next().await, Some(expected));
+            let mut probe = std::pin::pin!(ep.stun_binding(server));
+            let mut buf = [0; 256];
+            let (len, source) = tokio::select! {
+                r = &mut probe => panic!("premature response {r:?}"),
+                r = stun.recv_from(&mut buf) => r.unwrap(),
+            };
+            assert_eq!(source, expected);
+            let req = Message::from_bytes(&buf[..len]).unwrap();
+            let mut response = Message::builder_success(&req, MessageWriteVec::new());
+            response
+                .add_attribute(&XorMappedAddress::new(source, req.transaction_id()))
+                .unwrap();
+            let bytes = response.finish();
+            let other = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            other.send_to(&bytes, source).await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(50), &mut probe)
+                    .await
+                    .is_err()
+            );
+            stun.send_to(&bytes, source).await.unwrap();
+            assert_eq!(probe.await.unwrap(), expected);
+            assert!(ep.addr().relay_urls().next().is_none());
+            qad.shutdown().await.unwrap();
+            assert!(observations.next().await.is_none());
+            let mut epoch = ep.network_epoch();
+            let before = epoch.get();
+            ep.inner.force_network_change(true).await;
+            assert_ne!(epoch.updated().await.unwrap(), before);
+        })
+        .await
+        .unwrap();
+        let _ = timeout(Duration::from_millis(20), ep.stun_binding(server)).await;
+        assert!(ep.inner.stun.iter().all(|s| s.is_idle()));
+        ep.close().await;
     }
 }

@@ -92,6 +92,8 @@ pub(crate) mod biased_rtt_path_selector;
 pub(crate) mod concurrent_read_map;
 pub(crate) mod mapped_addrs;
 pub(crate) mod remote_map;
+#[cfg(all(not(wasm_browser), feature = "unstable-address-discovery"))]
+pub(crate) mod stun;
 pub(crate) mod transports;
 
 use self::mapped_addrs::{EndpointIdMappedAddr, MappedAddr};
@@ -365,6 +367,10 @@ pub(crate) struct Socket {
     /// Currently bound IP addresses of all sockets
     #[cfg(not(wasm_browser))]
     ip_bind_addrs: Vec<SocketAddr>,
+    #[cfg(all(not(wasm_browser), feature = "unstable-address-discovery"))]
+    pub(crate) stun: Vec<Arc<stun::Client>>,
+    #[cfg(all(not(wasm_browser), feature = "unstable-address-discovery"))]
+    pub(crate) network_epoch: Watchable<u64>,
     /// The DNS resolver to be used in this socket.
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
@@ -1008,6 +1014,10 @@ impl EndpointInner {
             home_relay_watch,
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
+            #[cfg(all(not(wasm_browser), feature = "unstable-address-discovery"))]
+            stun: transports.stun_clients(),
+            #[cfg(all(not(wasm_browser), feature = "unstable-address-discovery"))]
+            network_epoch: Watchable::new(0),
             tls_config: tls_config.clone(),
             proxy_url: proxy_url.clone(),
             hooks,
@@ -1299,7 +1309,7 @@ impl EndpointInner {
     }
 
     #[cfg(all(test, with_crypto_provider))]
-    async fn force_network_change(&self, is_major: bool) {
+    pub(crate) async fn force_network_change(&self, is_major: bool) {
         self.actor_sender
             .send(ActorMessage::ForceNetworkChange(is_major))
             .await
@@ -1693,6 +1703,11 @@ impl Actor {
 
             #[cfg(not(wasm_browser))]
             self.sock.dns_resolver.reset();
+            #[cfg(all(not(wasm_browser), feature = "unstable-address-discovery"))]
+            {
+                let epoch = &self.sock.network_epoch;
+                epoch.set(epoch.get().wrapping_add(1)).ok();
+            }
             self.re_stun(UpdateReason::LinkChangeMajor);
         } else {
             self.re_stun(UpdateReason::LinkChangeMinor);

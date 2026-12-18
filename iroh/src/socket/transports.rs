@@ -418,6 +418,11 @@ impl Transports {
         self.ip.iter().map(|t| t.bind_addr()).collect()
     }
 
+    #[cfg(all(not(wasm_browser), feature = "unstable-address-discovery"))]
+    pub(super) fn stun_clients(&self) -> Vec<Arc<super::stun::Client>> {
+        self.ip.iter().map(|ip| ip.stun.clone()).collect()
+    }
+
     fn custom_max_transmit_segments(&self) -> Option<NonZeroUsize> {
         self.custom.iter().map(|t| t.max_transmit_segments()).min()
     }

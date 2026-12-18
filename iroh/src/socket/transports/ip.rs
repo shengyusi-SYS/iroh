@@ -20,6 +20,8 @@ use crate::metrics::{EndpointMetrics, SocketMetrics};
 pub(crate) struct IpTransport {
     config: Config,
     socket: Arc<UdpSocket>,
+    #[cfg(feature = "unstable-address-discovery")]
+    pub(super) stun: Arc<crate::socket::stun::Client>,
     local_addr: Watchable<SocketAddr>,
     metrics: Arc<SocketMetrics>,
 }
@@ -180,9 +182,12 @@ impl IpTransport {
         // TODO: update when UdpSocket under the hood rebinds automatically
         let local_addr = Watchable::new(local_addr);
 
+        let socket = Arc::new(socket);
         Ok(Self {
             config,
-            socket: Arc::new(socket),
+            #[cfg(feature = "unstable-address-discovery")]
+            stun: Arc::new(crate::socket::stun::Client::new(config, &socket)),
+            socket,
             local_addr,
             metrics,
         })
@@ -205,9 +210,21 @@ impl IpTransport {
         match self.socket.poll_recv_noq(cx, bufs, metas) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(n)) => {
+                #[cfg(feature = "unstable-address-discovery")]
+                let probing = !self.stun.is_idle();
                 for i in 0..n {
                     let meta = &mut metas[i];
                     let recv_info = &mut recv_infos[i];
+                    #[cfg(feature = "unstable-address-discovery")]
+                    if probing && meta.stride > 0 {
+                        for packet in bufs[i][..meta.len].chunks(meta.stride) {
+                            if packet.starts_with(&[0x01, 0x01]) {
+                                self.stun.receive(meta.addr, packet);
+                            }
+                        }
+                        // Binding responses have no QUIC fixed bit. The endpoint
+                        // disables greasing, so noq will discard them in place.
+                    }
                     if meta.addr.is_ipv4() {
                         // The AsyncUdpSocket is an AF_INET6 socket and needs to show this
                         // as coming from an IPv4-mapped IPv6 addresses, since Noq will
