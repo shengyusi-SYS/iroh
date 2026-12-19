@@ -490,6 +490,23 @@ impl<'conn> Path<'conn> {
         self.data.upgrade(self.conn).stats()
     }
 
+    /// Updates keep-alive and idle detection for this path and sends a ping
+    /// to arm the new interval. Other paths keep their own timers.
+    ///
+    /// Use an interval shorter than the idle timeout. QUIC may extend the
+    /// timeout to allow for the path's probe timeout.
+    #[cfg(feature = "unstable-custom-transports")]
+    pub fn set_liveness(
+        &self,
+        keep_alive_interval: Duration,
+        max_idle_timeout: Duration,
+    ) -> Result<(), noq::ClosedPath> {
+        let path = self.data.upgrade(self.conn);
+        path.set_keep_alive_interval(Some(keep_alive_interval))?;
+        path.set_max_idle_timeout(Some(max_idle_timeout))?;
+        path.ping()
+    }
+
     /// Returns the path's round-trip time estimate.
     pub fn rtt(&self) -> Duration {
         self.stats().rtt
