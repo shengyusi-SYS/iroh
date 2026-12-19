@@ -670,25 +670,21 @@ impl Default for Addr {
     }
 }
 
+/// Undo IPv4 mapping without discarding the zone of a native IPv6 address.
+fn canonical_addr(mut addr: SocketAddr) -> SocketAddr {
+    addr.set_ip(addr.ip().to_canonical());
+    addr
+}
+
 impl From<SocketAddr> for Addr {
     fn from(value: SocketAddr) -> Self {
-        match value {
-            SocketAddr::V4(_) => Self::Ip(value),
-            SocketAddr::V6(addr) => {
-                Self::Ip(SocketAddr::new(addr.ip().to_canonical(), addr.port()))
-            }
-        }
+        Self::Ip(canonical_addr(value))
     }
 }
 
 impl From<&SocketAddr> for Addr {
     fn from(value: &SocketAddr) -> Self {
-        match value {
-            SocketAddr::V4(_) => Self::Ip(*value),
-            SocketAddr::V6(addr) => {
-                Self::Ip(SocketAddr::new(addr.ip().to_canonical(), addr.port()))
-            }
-        }
+        (*value).into()
     }
 }
 
@@ -1272,10 +1268,8 @@ impl noq::UdpSender for Sender {
             }
             MultipathMappedAddr::Ip(socket_addr) => {
                 // Ensure IPv6 mapped addresses are converted back
-                let socket_addr =
-                    SocketAddr::new(socket_addr.ip().to_canonical(), socket_addr.port());
                 FourTuple::Ip {
-                    remote: socket_addr,
+                    remote: canonical_addr(socket_addr),
                     local: noq_transmit.src_ip,
                 }
             }
@@ -1328,6 +1322,17 @@ mod tests {
     use n0_watcher::Watchable;
 
     use super::*;
+
+    #[test]
+    fn canonical_address_preserves_ipv6_zone() {
+        let addr: SocketAddr = "[fe80::1%7]:1234".parse().unwrap();
+        assert_eq!(Addr::from(addr), Addr::Ip(addr));
+        let mapped: SocketAddr = "[::ffff:192.0.2.1]:1234".parse().unwrap();
+        assert_eq!(
+            canonical_addr(mapped),
+            SocketAddr::from(([192, 0, 2, 1], 1234))
+        );
+    }
 
     impl TransportsSender {
         pub(in crate::socket) fn with_bounded_relay(
