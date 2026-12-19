@@ -55,7 +55,6 @@ use tokio::sync::{
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tracing::{Instrument, Level, Span, debug, error, event, info_span, instrument, trace, warn};
 use transports::{LocalAddrsWatch, Transport, TransportConfig};
-use url::Url;
 
 use self::{
     remote_map::{RemoteMap, RemoteStateMessage},
@@ -162,6 +161,8 @@ impl From<mpsc::error::SendError<RemoteStateMessage>> for RemoteStateActorStoppe
 /// Contains options for `Socket::listen`.
 #[derive(derive_more::Debug)]
 pub(crate) struct Options {
+    #[cfg(not(wasm_browser))]
+    pub(crate) udp_bind_options: netwatch::BindOptions,
     /// The configuration for the different transports.
     pub(crate) transports: Vec<TransportConfig>,
 
@@ -178,8 +179,8 @@ pub(crate) struct Options {
     #[cfg(not(wasm_browser))]
     pub(crate) dns_resolver: DnsResolver,
 
-    /// Proxy configuration.
-    pub(crate) proxy_url: Option<Url>,
+    /// Network and proxy configuration for outgoing connections.
+    pub(crate) client_config: crate::endpoint::ClientConfig,
 
     /// Minimum relay protocol version allowed during negotiation for all relay connections.
     pub(crate) min_relay_protocol_version: crate::RelayProtocolVersion,
@@ -386,8 +387,8 @@ pub(crate) struct Socket {
     configured_addrs: RwLock<BTreeSet<SocketAddr>>,
 
     pub(crate) tls_config: rustls::ClientConfig,
-    /// The proxy for HTTP(S) traffic, if any.
-    pub(crate) proxy_url: Option<Url>,
+    /// Network and proxy policy for HTTP(S) traffic.
+    pub(crate) client_config: crate::endpoint::ClientConfig,
 
     /// Metrics
     pub(crate) metrics: EndpointMetrics,
@@ -887,10 +888,12 @@ impl EndpointInner {
         let Options {
             secret_key,
             transports: transport_configs,
+            #[cfg(not(wasm_browser))]
+            udp_bind_options,
             address_lookup_user_data,
             #[cfg(not(wasm_browser))]
             dns_resolver,
-            proxy_url,
+            client_config,
             min_relay_protocol_version,
             server_config,
             tls_config,
@@ -937,7 +940,7 @@ impl EndpointInner {
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
-            proxy_url: proxy_url.clone(),
+            client_config: client_config.clone(),
             min_protocol_version: min_relay_protocol_version,
             ipv6_reported: ipv6_reported.clone(),
             tls_config: tls_config.clone(),
@@ -951,6 +954,8 @@ impl EndpointInner {
         let transports = Transports::bind(
             &transport_configs,
             relay_actor_config,
+            #[cfg(not(wasm_browser))]
+            udp_bind_options,
             &metrics,
             shutdown_token.child_token(),
         )
@@ -1022,7 +1027,7 @@ impl EndpointInner {
             #[cfg(all(not(wasm_browser), feature = "unstable-address-discovery"))]
             network_epoch: Watchable::new(0),
             tls_config: tls_config.clone(),
-            proxy_url: proxy_url.clone(),
+            client_config: client_config.clone(),
             hooks,
             span: span.clone(),
         });
@@ -1070,7 +1075,7 @@ impl EndpointInner {
             });
             net_report::Options::new(tls_config.clone())
                 .quic_config(qad_config)
-                .proxy_url(proxy_url.clone())
+                .client_config(client_config)
                 .net_report_config(net_report_config)
         };
 
@@ -2004,6 +2009,11 @@ impl Actor {
             }
 
             for ip in ips {
+                if let Some(network) = &self.sock.client_config.network
+                    && !network.allows_local_ip(ip)
+                {
+                    continue;
+                }
                 let port_if_unspecified = match ip {
                     IpAddr::V4(_) => has_ipv4_unspecified,
                     IpAddr::V6(_) => has_ipv6_unspecified,
@@ -2238,7 +2248,9 @@ mod tests {
                 TransportConfig::default_ipv6(),
             ],
             secret_key,
-            proxy_url: None,
+            client_config: Default::default(),
+            #[cfg(not(wasm_browser))]
+            udp_bind_options: Default::default(),
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             dns_resolver: DnsResolver::new(),
             server_config,
@@ -2659,7 +2671,9 @@ mod tests {
             secret_key: secret_key.clone(),
             address_lookup_user_data: None,
             dns_resolver,
-            proxy_url: None,
+            client_config: Default::default(),
+            #[cfg(not(wasm_browser))]
+            udp_bind_options: Default::default(),
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             server_config,
             tls_config: CaTlsConfig::default()

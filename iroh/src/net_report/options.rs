@@ -6,8 +6,6 @@ pub(crate) use imp::Options;
 mod imp {
     use std::collections::BTreeSet;
 
-    use url::Url;
-
     use crate::net_report::{NetReportConfig, QuicConfig, probes::Probe};
 
     /// Options for running probes
@@ -23,10 +21,8 @@ mod imp {
         pub(crate) quic_config: Option<QuicConfig>,
         /// TLS config for HTTPS probes.
         pub(crate) tls_config: rustls::ClientConfig,
-        /// Proxy to send the HTTP(S) based probes through.
-        ///
-        /// If not provided, the probes connect directly.
-        pub(crate) proxy_url: Option<Url>,
+        /// Proxy and network configuration used by HTTP probes.
+        pub(crate) client_config: crate::endpoint::ClientConfig,
         /// User-facing configuration.
         pub(crate) user_config: NetReportConfig,
     }
@@ -36,7 +32,7 @@ mod imp {
             Self {
                 quic_config: None,
                 tls_config,
-                proxy_url: None,
+                client_config: Default::default(),
                 user_config: NetReportConfig::default(),
             }
         }
@@ -46,9 +42,12 @@ mod imp {
             self
         }
 
-        /// Sets the proxy to send the HTTP(S) based probes through.
-        pub(crate) fn proxy_url(mut self, proxy_url: Option<Url>) -> Self {
-            self.proxy_url = proxy_url;
+        /// Sets the network policy for HTTP probes.
+        pub(crate) fn client_config(
+            mut self,
+            client_config: crate::endpoint::ClientConfig,
+        ) -> Self {
+            self.client_config = client_config;
             self
         }
 

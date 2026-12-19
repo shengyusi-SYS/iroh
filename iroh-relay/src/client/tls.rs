@@ -34,6 +34,7 @@ pub(super) struct MaybeTlsStreamBuilder {
     url: Url,
     dns_resolver: DnsResolver,
     proxy_url: Option<Url>,
+    pub(super) network: Option<std::sync::Arc<dyn super::ClientNetwork>>,
     prefer_ipv6: bool,
     tls_config: rustls::ClientConfig,
 }
@@ -48,6 +49,7 @@ impl MaybeTlsStreamBuilder {
             url,
             dns_resolver,
             proxy_url: None,
+            network: None,
             prefer_ipv6: false,
             tls_config,
         }
@@ -119,8 +121,13 @@ impl MaybeTlsStreamBuilder {
             let stream = self.dial_url_proxy(proxy.clone(), tls_connector).await?;
             Ok(ProxyStream::Proxied(stream))
         } else {
-            let stream =
-                dial_happy_eyeballs(&self.dns_resolver, &self.url, self.prefer_ipv6).await?;
+            let stream = dial_happy_eyeballs(
+                &self.dns_resolver,
+                &self.url,
+                self.prefer_ipv6,
+                self.network.as_deref(),
+            )
+            .await?;
             Ok(ProxyStream::Raw(stream))
         }
     }
@@ -133,12 +140,17 @@ impl MaybeTlsStreamBuilder {
     {
         debug!(%self.url, proxy_url = %with_password_masked(&proxy_url), "dial url via proxy");
 
-        let tcp_stream = dial_happy_eyeballs(&self.dns_resolver, &proxy_url, self.prefer_ipv6)
-            .await
-            .map_err(|err| match err {
-                DialError::InvalidTargetPort { meta } => DialError::ProxyInvalidTargetPort { meta },
-                err => err,
-            })?;
+        let tcp_stream = dial_happy_eyeballs(
+            &self.dns_resolver,
+            &proxy_url,
+            self.prefer_ipv6,
+            self.network.as_deref(),
+        )
+        .await
+        .map_err(|err| match err {
+            DialError::InvalidTargetPort { meta } => DialError::ProxyInvalidTargetPort { meta },
+            err => err,
+        })?;
 
         // Setup TLS if necessary
         let io = if proxy_url.scheme() == "http" {
@@ -251,6 +263,7 @@ async fn dial_happy_eyeballs(
     dns_resolver: &DnsResolver,
     url: &Url,
     prefer_ipv6: bool,
+    network: Option<&dyn super::ClientNetwork>,
 ) -> Result<TcpStream, DialError> {
     let port = url_port(url).ok_or_else(|| e!(DialError::InvalidTargetPort))?;
 
@@ -288,11 +301,16 @@ async fn dial_happy_eyeballs(
             dials.push(
                 async move {
                     trace!("connecting TCP stream");
-                    let stream = time::timeout(DIAL_ENDPOINT_TIMEOUT, TcpStream::connect(addr))
-                        .await
-                        .map_err(DialError::from)
-                        .and_then(|res| res.map_err(DialError::from))
-                        .inspect_err(|err| debug!("failed to connect: {err:#}"))?;
+                    let stream = time::timeout(DIAL_ENDPOINT_TIMEOUT, async {
+                        match network {
+                            Some(network) => network.tcp_socket(addr)?.connect(addr).await,
+                            None => TcpStream::connect(addr).await,
+                        }
+                    })
+                    .await
+                    .map_err(DialError::from)
+                    .and_then(|res| res.map_err(DialError::from))
+                    .inspect_err(|err| debug!("failed to connect: {err:#}"))?;
                     trace!("TCP stream connected");
                     stream.set_nodelay(true)?;
                     Ok(stream)
@@ -421,7 +439,7 @@ mod tests {
 
         let addrs = (1..5).map(dead_v4).chain([Ipv4Addr::LOCALHOST]).collect();
         let resolver = static_resolver(addrs, vec![]);
-        let stream = dial_happy_eyeballs(&resolver, &relay_url(port), false)
+        let stream = dial_happy_eyeballs(&resolver, &relay_url(port), false, None)
             .await
             .expect("should skip the invalid addrs and still connect");
         assert_eq!(stream.peer_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
@@ -434,7 +452,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let resolver = static_resolver(vec![Ipv4Addr::LOCALHOST], vec![dead_v6(1), dead_v6(2)]);
 
-        let stream = dial_happy_eyeballs(&resolver, &relay_url(port), true)
+        let stream = dial_happy_eyeballs(&resolver, &relay_url(port), true, None)
             .await
             .expect("falls back to IPv4");
         assert!(stream.peer_addr().unwrap().is_ipv4());
@@ -443,7 +461,7 @@ mod tests {
     #[tokio::test]
     async fn errors_when_all_addresses_unreachable() {
         let resolver = static_resolver(vec![dead_v4(1), dead_v4(2)], vec![dead_v6(1)]);
-        let err = dial_happy_eyeballs(&resolver, &relay_url(80), true)
+        let err = dial_happy_eyeballs(&resolver, &relay_url(80), true, None)
             .await
             .expect_err("nothing reachable");
         dbg!(&err);
@@ -456,7 +474,7 @@ mod tests {
     #[tokio::test]
     async fn errors_when_nothing_resolves() {
         let resolver = static_resolver(vec![], vec![]);
-        let err = dial_happy_eyeballs(&resolver, &relay_url(80), false)
+        let err = dial_happy_eyeballs(&resolver, &relay_url(80), false, None)
             .await
             .expect_err("no addresses to dial");
         assert!(matches!(err, DialError::Dns { .. }));

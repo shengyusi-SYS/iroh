@@ -125,6 +125,26 @@ use crate::socket::transports::IpConfig;
 use crate::socket::transports::TransportConfig;
 pub use crate::{net_report::NetReportConfig, portmapper::PortmapperConfig};
 
+#[cfg(not(wasm_browser))]
+pub use iroh_relay::client::ClientNetwork;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClientConfig {
+    pub(crate) proxy_url: Option<Url>,
+    #[cfg(not(wasm_browser))]
+    pub(crate) network: Option<std::sync::Arc<dyn ClientNetwork>>,
+}
+
+#[cfg(not(wasm_browser))]
+impl ClientConfig {
+    pub(crate) fn configure(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        match &self.network {
+            Some(network) => network.http_client(builder),
+            None => builder,
+        }
+    }
+}
+
 /// Builder for [`Endpoint`].
 ///
 /// By default the endpoint will generate a new random [`SecretKey`], which will result in a
@@ -142,7 +162,9 @@ pub struct Builder {
     /// Default address filter applied to all address lookup services added via
     /// [`Builder::address_lookup`].
     addr_filter: Option<AddrFilter>,
-    proxy_url: Option<Url>,
+    client_config: ClientConfig,
+    #[cfg(not(wasm_browser))]
+    udp_bind_options: netwatch::BindOptions,
     ca_tls_config: Option<CaTlsConfig>,
     min_relay_protocol_version: crate::RelayProtocolVersion,
     #[cfg(not(wasm_browser))]
@@ -211,7 +233,9 @@ impl Builder {
             address_lookup: Default::default(),
             address_lookup_user_data: Default::default(),
             addr_filter: None,
-            proxy_url: None,
+            client_config: Default::default(),
+            #[cfg(not(wasm_browser))]
+            udp_bind_options: Default::default(),
             ca_tls_config: None,
             min_relay_protocol_version: crate::RelayProtocolVersion::OLDEST,
             #[cfg(not(wasm_browser))]
@@ -279,7 +303,9 @@ impl Builder {
             transports: self.transports,
             secret_key,
             address_lookup_user_data: self.address_lookup_user_data,
-            proxy_url: self.proxy_url,
+            client_config: self.client_config,
+            #[cfg(not(wasm_browser))]
+            udp_bind_options: self.udp_bind_options,
             min_relay_protocol_version: self.min_relay_protocol_version,
             #[cfg(not(wasm_browser))]
             dns_resolver,
@@ -730,9 +756,23 @@ impl Builder {
         self
     }
 
+    /// Configures native UDP sockets before their initial bind and on every rebind.
+    #[cfg(not(wasm_browser))]
+    pub fn udp_bind_options(mut self, options: netwatch::BindOptions) -> Self {
+        self.udp_bind_options = options;
+        self
+    }
+
+    /// Sets a network policy for relay and proxy TCP sockets, HTTP probes and Pkarr.
+    #[cfg(not(wasm_browser))]
+    pub fn client_network(mut self, network: std::sync::Arc<dyn ClientNetwork>) -> Self {
+        self.client_config.network = Some(network);
+        self
+    }
+
     /// Sets an explicit proxy url to proxy all HTTP(S) traffic through.
     pub fn proxy_url(mut self, url: Url) -> Self {
-        self.proxy_url.replace(url);
+        self.client_config.proxy_url.replace(url);
         self
     }
 
@@ -743,7 +783,7 @@ impl Builder {
     /// - `HTTPS_PROXY`
     /// - `https_proxy`
     pub fn proxy_from_env(mut self) -> Self {
-        self.proxy_url = proxy_url_from_env();
+        self.client_config.proxy_url = proxy_url_from_env();
         self
     }
 
@@ -1675,12 +1715,10 @@ impl Endpoint {
         &self.inner.tls_config
     }
 
-    /// Returns the proxy that HTTP(S) traffic is sent through, if any.
-    ///
-    /// The pkarr publisher and resolver send their HTTP requests through it.
+    /// Configuration for the Pkarr publisher and resolver.
     #[cfg(not(wasm_browser))]
-    pub(crate) fn proxy_url(&self) -> Option<&Url> {
-        self.inner.proxy_url.as_ref()
+    pub(crate) fn client_config(&self) -> &ClientConfig {
+        &self.inner.client_config
     }
 
     /// Returns the Address Lookup service, if configured.

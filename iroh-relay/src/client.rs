@@ -152,6 +152,29 @@ pub enum DialError {
     ProxyInvalidTargetPort {},
 }
 
+/// Host network policy for outbound connections.
+///
+/// Implementations can bind outgoing connections to a local interface without
+/// changing the system route or replacing relay authentication and TLS.
+#[cfg(not(wasm_browser))]
+pub trait ClientNetwork: std::fmt::Debug + Send + Sync + 'static {
+    /// Returns an unconnected socket of the correct address family.
+    fn tcp_socket(&self, remote: SocketAddr) -> std::io::Result<tokio::net::TcpSocket>;
+
+    /// Whether an IP on a wildcard-bound socket may be advertised as a local candidate.
+    fn allows_local_ip(&self, _ip: std::net::IpAddr) -> bool {
+        true
+    }
+
+    /// Configures the HTTP client used for network reports and address lookups.
+    fn http_client(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        builder
+    }
+
+    /// Reports the local socket of the relay or proxy connection.
+    fn connected(&self, _relay: &RelayUrl, _local: SocketAddr) {}
+}
+
 /// Build a Client.
 #[derive(derive_more::Debug, Clone)]
 pub struct ClientBuilder {
@@ -164,6 +187,8 @@ pub struct ClientBuilder {
     tls_config: Option<rustls::ClientConfig>,
     /// HTTP Proxy
     proxy_url: Option<Url>,
+    #[cfg(not(wasm_browser))]
+    network: Option<Arc<dyn ClientNetwork>>,
     /// The secret key of this client.
     secret_key: SecretKey,
     /// Optional authorization token.
@@ -191,6 +216,8 @@ impl ClientBuilder {
             url: url.into(),
             tls_config: None,
             proxy_url: None,
+            #[cfg(not(wasm_browser))]
+            network: None,
             secret_key,
             #[cfg(not(wasm_browser))]
             dns_resolver,
@@ -239,6 +266,13 @@ impl ClientBuilder {
         S: Fn() -> bool + Send + Sync + 'static,
     {
         self.address_family_selector = Some(Arc::new(selector));
+        self
+    }
+
+    /// Sets a network policy for connections to the relay or its proxy.
+    #[cfg(not(wasm_browser))]
+    pub fn client_network(mut self, network: Arc<dyn ClientNetwork>) -> Self {
+        self.network = Some(network);
         self
     }
 
@@ -359,17 +393,20 @@ impl ClientBuilder {
             .clone()
             .ok_or_else(|| e!(ConnectError::MissingCryptoProvider))?;
 
-        #[allow(unused_mut)]
         let mut builder =
             MaybeTlsStreamBuilder::new(dial_url.clone(), self.dns_resolver.clone(), tls_config)
                 .prefer_ipv6(self.prefer_ipv6())
                 .proxy_url(self.proxy_url.clone());
+        builder.network = self.network.clone();
 
         let stream = builder.connect().await?;
         let local_addr = stream
             .as_ref()
             .local_addr()
             .map_err(|_| e!(ConnectError::NoLocalAddr))?;
+        if let Some(network) = &self.network {
+            network.connected(&self.url, local_addr);
+        }
 
         let mut builder = tokio_websockets::ClientBuilder::new()
             .uri(dial_url.as_str())

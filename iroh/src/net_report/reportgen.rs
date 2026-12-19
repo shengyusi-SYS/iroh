@@ -45,6 +45,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info_span, trace, warn};
 #[cfg(not(wasm_browser))]
+#[cfg(test)]
 use url::Url;
 
 #[cfg(not(wasm_browser))]
@@ -109,8 +110,8 @@ pub(super) struct SocketState {
     pub(super) quic_client: Option<QuicClient>,
     /// The DNS resolver to use for probes that need to resolve DNS records.
     pub(super) dns_resolver: DnsResolver,
-    /// The proxy to send the HTTP(S) based probes through, if any.
-    pub(super) proxy_url: Option<Url>,
+    /// Proxy and network configuration for HTTP probes.
+    pub(super) client_config: crate::endpoint::ClientConfig,
 }
 
 impl Client {
@@ -294,7 +295,7 @@ impl Actor {
                 .and_then(|l| l.preferred_relay.clone());
 
             let dns_resolver = self.socket_state.dns_resolver.clone();
-            let proxy_url = self.socket_state.proxy_url.clone();
+            let client_config = self.socket_state.client_config.clone();
             let dm = self.relay_map.clone();
             let token = token.clone();
             #[cfg(not(wasm_browser))]
@@ -312,7 +313,7 @@ impl Actor {
                                     &dm,
                                     preferred_relay,
                                     tls_config,
-                                    proxy_url.as_ref(),
+                                    &client_config,
                                 ),
                             )
                             .await
@@ -539,7 +540,7 @@ impl Probe {
                         #[cfg(not(wasm_browser))]
                         tls_config,
                         #[cfg(not(wasm_browser))]
-                        socket_state.proxy_url.as_ref(),
+                        &socket_state.client_config,
                     )
                     .await
                     {
@@ -603,7 +604,7 @@ async fn check_captive_portal(
     dm: &RelayMap,
     preferred_relay: Option<RelayUrl>,
     tls_config: rustls::ClientConfig,
-    proxy_url: Option<&Url>,
+    client_config: &crate::endpoint::ClientConfig,
 ) -> Result<bool, CaptivePortalError> {
     // If we have a preferred relay and we can use it for non-QAD requests, try that;
     // otherwise, pick a random one suitable for non-STUN requests.
@@ -626,9 +627,10 @@ async fn check_captive_portal(
         }
     };
 
-    let mut builder = reqwest_client_builder(tls_config, dns_resolver.clone())
+    let mut builder = client_config
+        .configure(reqwest_client_builder(tls_config, dns_resolver.clone()))
         .redirect(reqwest::redirect::Policy::none());
-    if let Some(proxy_url) = proxy_url {
+    if let Some(proxy_url) = &client_config.proxy_url {
         let proxy = reqwest::Proxy::all(proxy_url.clone())
             .map_err(|err| e!(CaptivePortalError::CreateReqwestClient, err))?;
         builder = builder.proxy(proxy);
@@ -845,22 +847,20 @@ async fn run_https_probe(
     #[cfg(not(wasm_browser))] dns_resolver: &DnsResolver,
     relay: RelayUrl,
     #[cfg(not(wasm_browser))] tls_config: rustls::ClientConfig,
-    #[cfg(not(wasm_browser))] proxy_url: Option<&Url>,
+    #[cfg(not(wasm_browser))] client_config: &crate::endpoint::ClientConfig,
 ) -> Result<HttpsProbeReport, MeasureHttpsLatencyError> {
     trace!("HTTPS probe start");
     let url = relay.join(RELAY_PROBE_RELATIVE_PATH)?;
 
-    // This should also use same connection establishment as relay client itself, which
-    // needs to be more configurable so users can do more crazy things:
-    // https://github.com/n0-computer/iroh/issues/2901
     #[cfg(not(wasm_browser))]
-    let mut builder = reqwest_client_builder(tls_config, dns_resolver.clone())
+    let mut builder = client_config
+        .configure(reqwest_client_builder(tls_config, dns_resolver.clone()))
         .redirect(reqwest::redirect::Policy::none());
     #[cfg(wasm_browser)]
     let builder = reqwest_client_builder();
 
     #[cfg(not(wasm_browser))]
-    if let Some(proxy_url) = proxy_url {
+    if let Some(proxy_url) = &client_config.proxy_url {
         let proxy = reqwest::Proxy::all(proxy_url.clone())
             .map_err(|err| e!(MeasureHttpsLatencyError::CreateReqwestClient, err))?;
         builder = builder.proxy(proxy);
@@ -924,7 +924,7 @@ mod tests {
             CaTlsConfig::insecure_skip_verify()
                 .client_config(default_provider())
                 .expect("infallible"),
-            None,
+            &Default::default(),
         )
         .await?;
 
@@ -984,7 +984,10 @@ mod tests {
             CaTlsConfig::insecure_skip_verify()
                 .client_config(default_provider())
                 .expect("infallible"),
-            Some(&proxy_url),
+            &crate::endpoint::ClientConfig {
+                proxy_url: Some(proxy_url),
+                ..Default::default()
+            },
         )
         .await;
         assert!(
@@ -1023,13 +1026,19 @@ mod tests {
             // Nothing serves the captive portal check here, only where it connects matters.
             time::timeout(
                 Duration::from_secs(5),
-                check_captive_portal(&dns_resolver, &relay_map, None, tls_config.clone(), None),
+                check_captive_portal(
+                    &dns_resolver,
+                    &relay_map,
+                    None,
+                    tls_config.clone(),
+                    &Default::default(),
+                ),
             )
             .await
             .ok();
             time::timeout(
                 Duration::from_secs(5),
-                run_https_probe(&dns_resolver, relay.url, tls_config, None),
+                run_https_probe(&dns_resolver, relay.url, tls_config, &Default::default()),
             )
             .await
             .anyerr()??;

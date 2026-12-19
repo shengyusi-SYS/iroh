@@ -498,7 +498,7 @@ mod tests {
             my_relay: HomeRelayWatch::default(),
             secret_key: SecretKey::from_bytes(&[7u8; 32]),
             dns_resolver: DnsResolver::new(),
-            proxy_url: None,
+            client_config: Default::default(),
             min_protocol_version: crate::RelayProtocolVersion::OLDEST,
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()

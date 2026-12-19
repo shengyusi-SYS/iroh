@@ -278,7 +278,7 @@ impl Client {
             observer: opts.user_config.observer.clone(),
             quic_client,
             dns_resolver,
-            proxy_url: opts.proxy_url,
+            client_config: opts.client_config,
         };
 
         Client {

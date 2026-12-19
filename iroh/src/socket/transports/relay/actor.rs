@@ -59,7 +59,6 @@ use netwatch::interfaces;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, debug, error, event, info, info_span, instrument, trace, warn};
-use url::Url;
 
 use super::RelaySendReceiver;
 #[cfg(not(wasm_browser))]
@@ -227,7 +226,7 @@ struct RelayConnectionOptions {
     secret_key: SecretKey,
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
-    proxy_url: Option<Url>,
+    client_config: crate::endpoint::ClientConfig,
     min_protocol_version: crate::RelayProtocolVersion,
     prefer_ipv6: Arc<AtomicBool>,
     tls_config: rustls::ClientConfig,
@@ -341,7 +340,7 @@ impl ActiveRelayActor {
             secret_key,
             #[cfg(not(wasm_browser))]
             dns_resolver,
-            proxy_url,
+            client_config,
             min_protocol_version,
             prefer_ipv6,
             tls_config,
@@ -357,7 +356,11 @@ impl ActiveRelayActor {
         .tls_client_config(tls_config)
         .min_protocol_version(min_protocol_version)
         .address_family_selector(move || prefer_ipv6.load(Ordering::Relaxed));
-        if let Some(proxy_url) = proxy_url {
+        #[cfg(not(wasm_browser))]
+        if let Some(network) = client_config.network {
+            builder = builder.client_network(network);
+        }
+        if let Some(proxy_url) = client_config.proxy_url {
             builder = builder.proxy_url(proxy_url);
         }
 
@@ -1080,8 +1083,8 @@ pub(crate) struct Config {
     pub secret_key: SecretKey,
     #[cfg(not(wasm_browser))]
     pub dns_resolver: DnsResolver,
-    /// Proxy
-    pub proxy_url: Option<Url>,
+    /// Outgoing socket and proxy configuration.
+    pub client_config: crate::endpoint::ClientConfig,
     /// Minimum relay protocol version allowed during negotiation for all relay connections.
     pub min_protocol_version: crate::RelayProtocolVersion,
     /// If the last net_report report, reports IPv6 to be available.
@@ -1522,7 +1525,7 @@ impl RelayActor {
             secret_key: self.config.secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: self.config.dns_resolver.clone(),
-            proxy_url: self.config.proxy_url.clone(),
+            client_config: self.config.client_config.clone(),
             min_protocol_version: self.config.min_protocol_version,
             prefer_ipv6: self.config.ipv6_reported.clone(),
             tls_config: self.config.tls_config.clone(),
@@ -1735,7 +1738,7 @@ mod tests {
             my_relay: Default::default(),
             secret_key: SecretKey::from_bytes(&[0u8; 32]),
             dns_resolver: DnsResolver::new(),
-            proxy_url: None,
+            client_config: Default::default(),
             min_protocol_version: crate::RelayProtocolVersion::OLDEST,
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()
@@ -1765,7 +1768,7 @@ mod tests {
             my_relay: Default::default(),
             secret_key: SecretKey::from_bytes(&[0u8; 32]),
             dns_resolver: DnsResolver::new(),
-            proxy_url: None,
+            client_config: Default::default(),
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()
                 .client_config(default_provider())
@@ -1830,7 +1833,7 @@ mod tests {
             connection_opts: RelayConnectionOptions {
                 secret_key,
                 dns_resolver: DnsResolver::new(),
-                proxy_url: None,
+                client_config: Default::default(),
                 min_protocol_version: crate::RelayProtocolVersion::OLDEST,
                 prefer_ipv6: Arc::new(AtomicBool::new(true)),
                 tls_config: CaTlsConfig::insecure_skip_verify()
@@ -1958,7 +1961,7 @@ mod tests {
             my_relay: Default::default(),
             secret_key: SecretKey::from_bytes(&[1u8; 32]),
             dns_resolver: DnsResolver::new(),
-            proxy_url: None,
+            client_config: Default::default(),
             min_protocol_version: crate::RelayProtocolVersion::OLDEST,
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()
@@ -2379,7 +2382,7 @@ mod tests {
             connection_opts: RelayConnectionOptions {
                 secret_key,
                 dns_resolver: DnsResolver::new(),
-                proxy_url: None,
+                client_config: Default::default(),
                 min_protocol_version: crate::RelayProtocolVersion::OLDEST,
                 prefer_ipv6: Arc::new(AtomicBool::new(true)),
                 tls_config: CaTlsConfig::insecure_skip_verify()

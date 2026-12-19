@@ -180,7 +180,7 @@ pub struct PkarrPublisherBuilder {
     dns_resolver: Option<DnsResolver>,
     /// Taken from the endpoint in `into_address_lookup`.
     #[cfg(not(wasm_browser))]
-    proxy_url: Option<Url>,
+    client_config: crate::endpoint::ClientConfig,
 }
 
 impl PkarrPublisherBuilder {
@@ -195,7 +195,7 @@ impl PkarrPublisherBuilder {
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
             #[cfg(not(wasm_browser))]
-            proxy_url: None,
+            client_config: Default::default(),
         }
     }
 
@@ -255,11 +255,11 @@ impl PkarrPublisherBuilder {
         let pkarr_client = PkarrRelayClient::new(self.pkarr_relay);
 
         #[cfg(not(wasm_browser))]
-        let pkarr_client = PkarrRelayClient::with_proxy(
+        let pkarr_client = PkarrRelayClient::with_config(
             self.pkarr_relay,
             tls_config,
             self.dns_resolver.unwrap_or_default(),
-            self.proxy_url,
+            self.client_config,
         );
 
         PkarrPublisher::new(
@@ -284,7 +284,7 @@ impl AddressLookupBuilder for PkarrPublisherBuilder {
         }
         #[cfg(not(wasm_browser))]
         {
-            self.proxy_url = endpoint.proxy_url().cloned();
+            self.client_config = endpoint.client_config().clone();
         }
         let tls_config = endpoint.tls_config().clone();
         self.target = Target::configured(Target::url(
@@ -494,7 +494,7 @@ pub struct PkarrResolverBuilder {
     dns_resolver: Option<DnsResolver>,
     /// Taken from the endpoint in `into_address_lookup`.
     #[cfg(not(wasm_browser))]
-    proxy_url: Option<Url>,
+    client_config: crate::endpoint::ClientConfig,
 }
 
 impl PkarrResolverBuilder {
@@ -511,11 +511,11 @@ impl PkarrResolverBuilder {
         let pkarr_client = PkarrRelayClient::new(self.pkarr_relay);
 
         #[cfg(not(wasm_browser))]
-        let pkarr_client = PkarrRelayClient::with_proxy(
+        let pkarr_client = PkarrRelayClient::with_config(
             self.pkarr_relay,
             tls_config,
             self.dns_resolver.unwrap_or_default(),
-            self.proxy_url,
+            self.client_config,
         );
 
         PkarrResolver {
@@ -536,7 +536,7 @@ impl AddressLookupBuilder for PkarrResolverBuilder {
         }
         #[cfg(not(wasm_browser))]
         {
-            self.proxy_url = endpoint.proxy_url().cloned();
+            self.client_config = endpoint.client_config().clone();
         }
         let tls_config = endpoint.tls_config().clone();
         let mut resolver = self.build(tls_config);
@@ -578,7 +578,7 @@ impl PkarrResolver {
             #[cfg(not(wasm_browser))]
             dns_resolver: None,
             #[cfg(not(wasm_browser))]
-            proxy_url: None,
+            client_config: Default::default(),
         }
     }
 
@@ -679,19 +679,24 @@ impl PkarrRelayClient {
         tls_config: rustls::ClientConfig,
         dns_resolver: DnsResolver,
     ) -> Self {
-        Self::with_proxy(pkarr_relay_url, tls_config, dns_resolver, None)
+        Self::with_config(
+            pkarr_relay_url,
+            tls_config,
+            dns_resolver,
+            Default::default(),
+        )
     }
 
-    /// Creates a [`PkarrRelayClient`] that sends its requests through `proxy_url`, if set.
+    /// Creates a [`PkarrRelayClient`] with the endpoint network and proxy configuration.
     #[cfg(not(wasm_browser))]
-    pub(crate) fn with_proxy(
+    pub(crate) fn with_config(
         pkarr_relay_url: Url,
         tls_config: rustls::ClientConfig,
         dns_resolver: DnsResolver,
-        proxy_url: Option<Url>,
+        client_config: crate::endpoint::ClientConfig,
     ) -> Self {
-        let mut builder = reqwest_client_builder(tls_config, dns_resolver);
-        if let Some(proxy_url) = proxy_url {
+        let mut builder = client_config.configure(reqwest_client_builder(tls_config, dns_resolver));
+        if let Some(proxy_url) = client_config.proxy_url {
             match reqwest::Proxy::all(proxy_url.clone()) {
                 Ok(proxy) => builder = builder.proxy(proxy),
                 // reqwest only rejects unsupported schemes. The relay client
