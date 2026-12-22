@@ -1205,6 +1205,25 @@ impl Connection<HandshakeCompleted> {
         self.inner.initiate_nat_traversal_round()
     }
 
+    /// Include a temporary client socket in one native UDP traversal round.
+    /// The caller owns the socket and validates the resulting custom path.
+    #[cfg(feature = "unstable-custom-transports")]
+    pub fn punch_udp_from(
+        &self,
+        local: std::net::SocketAddr,
+    ) -> Result<Vec<std::net::SocketAddr>, noq_proto::n0_nat_traversal::Error> {
+        if self.side() != Side::Client
+            || self.inner.get_local_nat_traversal_addresses()?.contains(&local)
+        {
+            return self.punch_udp();
+        }
+        self.inner.add_nat_traversal_address(local)?;
+        // REACH_OUT frames already own their addresses when the round starts.
+        let result = self.punch_udp();
+        self.inner.remove_nat_traversal_address(local)?;
+        result
+    }
+
     /// Opens or revalidates a direct UDP backup path to a known peer address.
     #[cfg(feature = "unstable-custom-transports")]
     pub async fn open_udp_path(&self, remote: std::net::SocketAddr) -> Result<PathId, PathError> {
