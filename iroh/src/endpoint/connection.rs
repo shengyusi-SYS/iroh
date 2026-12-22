@@ -1197,11 +1197,22 @@ impl Connection<HandshakeCompleted> {
         .await
     }
 
+    /// Ask both peers to probe their advertised UDP candidates on this client connection.
+    #[cfg(feature = "unstable-custom-transports")]
+    pub fn punch_udp(
+        &self,
+    ) -> Result<Vec<std::net::SocketAddr>, noq_proto::n0_nat_traversal::Error> {
+        self.inner.initiate_nat_traversal_round()
+    }
+
     /// Opens or revalidates a direct UDP backup path to a known peer address.
     #[cfg(feature = "unstable-custom-transports")]
     pub async fn open_udp_path(&self, remote: std::net::SocketAddr) -> Result<PathId, PathError> {
-        self.open_backup_path(transports::FourTuple::Ip { local: None, remote })
-            .await
+        self.open_backup_path(transports::FourTuple::Ip {
+            local: None,
+            remote,
+        })
+        .await
     }
 
     /// Opens or reuses a relay path to this connection's peer.

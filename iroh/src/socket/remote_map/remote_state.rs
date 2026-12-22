@@ -724,7 +724,7 @@ impl RemoteStateActor {
     /// Propagates a change of [`State::selected_path`] to noq.
     ///
     /// Iterates over all connections and applies the selected path as follows:
-    /// - Closes non-selected IP paths (but keeps one IP path open still)
+    /// - Retains one IP path per address family
     /// - Sets all non-selected paths to [`PathStatus::Backup`]
     /// - Opens the selected path if it does not exist on the connection
     /// - Sets the selected path to [`PathStatus::Available`]
@@ -750,15 +750,17 @@ impl RemoteStateActor {
                     continue;
                 };
 
-                // Closes redundant IP paths so that at most one remains per connection.
-                //
-                // Relay and custom paths are kept open. Only the client closes paths,
-                // to avoid the client and server independently closing different paths
-                // and racing to abandon the last one.
+                // Keep the selected tuple, or the oldest live tuple of each other
+                // family. Only the client prunes, so peers cannot race each other.
                 if conn.side().is_client()
-                    && path_fourtuple.is_ip()
+                    && let transports::FourTuple::Ip { remote, .. } = path_fourtuple
                     && path_fourtuple != &selected
-                    && conn_state.paths.values().filter(|a| a.is_ip()).count() > 1
+                    && conn_state.paths.iter().any(|(id, other)| {
+                        matches!(other, transports::FourTuple::Ip { remote: addr, .. }
+                            if addr.is_ipv6() == remote.is_ipv6())
+                            && (other == &selected || id < path_id)
+                            && conn.path(*id).is_some()
+                    })
                 {
                     trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
                     match path.close() {
