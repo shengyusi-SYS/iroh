@@ -1197,6 +1197,13 @@ impl Connection<HandshakeCompleted> {
         .await
     }
 
+    /// Opens or revalidates a direct UDP backup path to a known peer address.
+    #[cfg(feature = "unstable-custom-transports")]
+    pub async fn open_udp_path(&self, remote: std::net::SocketAddr) -> Result<PathId, PathError> {
+        self.open_backup_path(transports::FourTuple::Ip { local: None, remote })
+            .await
+    }
+
     /// Opens or reuses a relay path to this connection's peer.
     ///
     /// The QUIC client can revalidate a previously used relay after an outage
