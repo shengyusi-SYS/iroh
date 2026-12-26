@@ -32,7 +32,7 @@ use std::{
 use iroh_base::TransportAddr;
 use n0_future::{StreamExt, time::Duration};
 use noq::WeakPathHandle;
-use noq_proto::PathId;
+use noq_proto::{PathAbandonReason, PathId};
 use smallvec::SmallVec;
 use tokio::sync::{Notify, broadcast, futures::Notified};
 use tokio_stream::{
@@ -74,6 +74,9 @@ pub enum PathEvent {
         local_addr: LocalTransportAddr,
         /// Path statistics captured at close time.
         last_stats: Box<PathStats>,
+        /// Why this path was abandoned. Absent when the whole connection
+        /// closes or a custom transport is removed before an abandon event.
+        reason: Option<PathAbandonReason>,
     },
     /// This path was selected for transmission of application data.
     #[non_exhaustive]
@@ -196,7 +199,12 @@ impl PathStateSender {
     }
 
     /// Records that a path was abandoned by `noq`.
-    pub(super) fn record_abandoned(&self, id: PathId, conn: &noq::Connection) {
+    pub(super) fn record_abandoned(
+        &self,
+        id: PathId,
+        conn: &noq::Connection,
+        reason: Option<PathAbandonReason>,
+    ) {
         let removed = {
             let mut state = self.shared.state.lock().expect("poisoned");
             if state.selected == Some(id) {
@@ -216,6 +224,7 @@ impl PathStateSender {
                 remote_addr: data.remote_addr.clone(),
                 local_addr: data.local_addr.clone(),
                 last_stats: Box::new(stats),
+                reason,
             });
         }
     }
@@ -270,6 +279,7 @@ impl PathStateSender {
                         remote_addr: path.remote_addr.clone(),
                         local_addr: path.local_addr.clone(),
                         last_stats: Box::new(*stats),
+                        reason: None,
                     });
                 } else {
                     warn!(

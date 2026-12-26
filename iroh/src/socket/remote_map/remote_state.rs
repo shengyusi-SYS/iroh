@@ -491,7 +491,7 @@ impl RemoteStateActor {
                 if let Some(path) = conn.path(id) {
                     close_unavailable_custom_path(&conn, &path);
                 }
-                conn_state.remove_path(&id, &conn);
+                conn_state.remove_path(&id, &conn, None);
             }
         }
         self.select_path();
@@ -645,7 +645,8 @@ impl RemoteStateActor {
             }
             NoqPathEvent::Abandoned { id, reason, .. } => {
                 // Remove abandoned path from the conn state.
-                let Some(network_path) = conn_state.remove_path(&id, &conn) else {
+                let Some(network_path) = conn_state.remove_path(&id, &conn, Some(reason.clone()))
+                else {
                     debug!(%id, "path not in path_id_map");
                     return;
                 };
@@ -672,8 +673,19 @@ impl RemoteStateActor {
                     ?reason
                 );
 
-                // If the remote closed our selected path, select a new one.
+                // Use the existing per-peer scheduler when the last direct
+                // path is lost. Don't reopen paths the application retired.
+                let recover = network_path.is_ip()
+                    && !matches!(
+                        reason,
+                        noq_proto::PathAbandonReason::ApplicationClosed { .. }
+                    )
+                    && !conn_state.paths.is_empty()
+                    && !conn_state.paths.values().any(|path| path.is_ip());
                 self.select_path();
+                if recover {
+                    self.trigger_holepunching();
+                }
             }
             NoqPathEvent::Discarded { id, path_stats, .. } => {
                 trace!(%id, ?path_stats, "path discarded");
@@ -1388,9 +1400,10 @@ impl ConnectionState {
         &mut self,
         path_id: &PathId,
         conn: &noq::Connection,
+        reason: Option<noq_proto::PathAbandonReason>,
     ) -> Option<transports::FourTuple> {
         let addr = self.paths.remove(path_id)?;
-        self.path_state.record_abandoned(*path_id, conn);
+        self.path_state.record_abandoned(*path_id, conn, reason);
         Some(addr)
     }
 }
